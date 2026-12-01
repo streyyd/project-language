@@ -1,22 +1,29 @@
+import { isKnowledgeDimension } from '../domain/srs'
 import {
   isCreateVocabularyItemInput,
-  isVocabularyItem,
+  isKnowledgeState,
   type CreateVocabularyItemInput,
+  type KnowledgeDimension,
+  type KnowledgeState,
   type UpdateVocabularyItemInput,
   type VocabularyItem,
 } from '../domain/vocabulary'
 import {
-  readStorageValue,
   StorageError,
   writeStorageValue,
+  type KeyValueStorage,
 } from './storage'
+import {
+  CURRENT_VOCABULARY_STORAGE_VERSION,
+  isVocabularyStorageV2,
+  loadVocabularyStorage,
+  VOCABULARY_STORAGE_KEY,
+  VocabularyMigrationError,
+  type VocabularyStorageV2,
+} from './vocabularyMigrations'
 
-const VOCABULARY_STORAGE_KEY = 'project-language:vocabulary:v1'
-const STORAGE_VERSION = 1
-
-interface VocabularyStorage {
-  version: number
-  items: VocabularyItem[]
+export interface VocabularyRepositoryOptions {
+  storage?: KeyValueStorage
 }
 
 export class VocabularyRepositoryError extends Error {
@@ -26,38 +33,16 @@ export class VocabularyRepositoryError extends Error {
   }
 }
 
-function isVocabularyStorage(value: unknown): value is VocabularyStorage {
-  if (typeof value !== 'object' || value === null) {
-    return false
-  }
-
-  const storage = value as Record<string, unknown>
-
-  return (
-    storage.version === STORAGE_VERSION &&
-    Array.isArray(storage.items) &&
-    storage.items.every(isVocabularyItem)
-  )
-}
-
-function readStorage(): VocabularyStorage {
+function readStorage(storage?: KeyValueStorage): VocabularyStorageV2 {
   try {
-    const storage = readStorageValue(VOCABULARY_STORAGE_KEY, (value) => value)
-
-    if (storage === null) {
-      return { version: STORAGE_VERSION, items: [] }
-    }
-
-    if (!isVocabularyStorage(storage)) {
-      throw new VocabularyRepositoryError(
-        'The saved vocabulary has an unsupported format.',
-      )
-    }
-
-    return storage
+    return loadVocabularyStorage(storage)
   } catch (error) {
     if (error instanceof VocabularyRepositoryError) {
       throw error
+    }
+
+    if (error instanceof VocabularyMigrationError) {
+      throw new VocabularyRepositoryError(error.message, { cause: error })
     }
 
     throw new VocabularyRepositoryError('Unable to load your vocabulary.', {
@@ -66,9 +51,18 @@ function readStorage(): VocabularyStorage {
   }
 }
 
-function writeStorage(storage: VocabularyStorage): void {
+function writeStorage(
+  payload: VocabularyStorageV2,
+  storage?: KeyValueStorage,
+): void {
+  if (!isVocabularyStorageV2(payload)) {
+    throw new VocabularyRepositoryError(
+      'Refusing to save invalid vocabulary data.',
+    )
+  }
+
   try {
-    writeStorageValue(VOCABULARY_STORAGE_KEY, storage)
+    writeStorageValue(VOCABULARY_STORAGE_KEY, payload, storage)
   } catch (error) {
     if (error instanceof StorageError) {
       throw new VocabularyRepositoryError('Unable to save your vocabulary.', {
@@ -92,7 +86,6 @@ function cleanInput(
   }
 
   return {
-    ...input,
     languageCode: input.languageCode.trim(),
     term: input.term.trim(),
     translations: input.translations
@@ -101,21 +94,28 @@ function cleanInput(
     reading: input.reading?.trim() || undefined,
     example: input.example?.trim() || undefined,
     note: input.note?.trim() || undefined,
+    languageData: input.languageData
+      ? structuredClone(input.languageData)
+      : undefined,
   }
 }
 
-export function getVocabularyItems(): VocabularyItem[] {
-  return readStorage().items
+export function getVocabularyItems(
+  options?: VocabularyRepositoryOptions,
+): VocabularyItem[] {
+  return readStorage(options?.storage).items
 }
 
 export function createVocabularyItem(
   input: CreateVocabularyItemInput,
+  options?: VocabularyRepositoryOptions,
 ): VocabularyItem {
-  return createVocabularyItems([input])[0]
+  return createVocabularyItems([input], options)[0]
 }
 
 export function createVocabularyItems(
   inputs: CreateVocabularyItemInput[],
+  options?: VocabularyRepositoryOptions,
 ): VocabularyItem[] {
   const cleanEntries = inputs.map(cleanInput)
 
@@ -131,8 +131,8 @@ export function createVocabularyItems(
   }
 
   const now = new Date().toISOString()
-  const storage = readStorage()
-  const items = cleanEntries.map((cleanEntry) => ({
+  const currentStorage = readStorage(options?.storage)
+  const items: VocabularyItem[] = cleanEntries.map((cleanEntry) => ({
     ...cleanEntry,
     id: createId(),
     knowledge: {},
@@ -140,54 +140,134 @@ export function createVocabularyItems(
     updatedAt: now,
   }))
 
-  writeStorage({ ...storage, items: [...items, ...storage.items] })
+  writeStorage(
+    {
+      version: CURRENT_VOCABULARY_STORAGE_VERSION,
+      items: [...items, ...currentStorage.items],
+    },
+    options?.storage,
+  )
   return items
 }
 
 export function updateVocabularyItem(
   id: string,
   input: UpdateVocabularyItemInput,
+  options?: VocabularyRepositoryOptions,
 ): VocabularyItem {
   const cleanEntry = cleanInput(input)
 
-  if (!cleanEntry.languageCode || !cleanEntry.term || !cleanEntry.translations.length) {
+  if (
+    !cleanEntry.languageCode ||
+    !cleanEntry.term ||
+    !cleanEntry.translations.length
+  ) {
     throw new VocabularyRepositoryError(
       'A language, word, and translation are required.',
     )
   }
 
-  const storage = readStorage()
-  const item = storage.items.find((entry) => entry.id === id)
+  const currentStorage = readStorage(options?.storage)
+  const item = currentStorage.items.find((entry) => entry.id === id)
 
   if (!item) {
     throw new VocabularyRepositoryError('The vocabulary entry was not found.')
   }
 
   const updatedItem: VocabularyItem = {
-    ...item,
-    ...cleanEntry,
+    id: item.id,
+    languageCode: cleanEntry.languageCode,
+    term: cleanEntry.term,
+    translations: cleanEntry.translations,
+    reading: cleanEntry.reading,
+    example: cleanEntry.example,
+    note: cleanEntry.note,
+    languageData: cleanEntry.languageData,
+    knowledge: structuredClone(item.knowledge),
+    createdAt: item.createdAt,
     updatedAt: new Date().toISOString(),
   }
 
-  writeStorage({
-    ...storage,
-    items: storage.items.map((entry) =>
-      entry.id === id ? updatedItem : entry,
-    ),
-  })
+  writeStorage(
+    {
+      version: CURRENT_VOCABULARY_STORAGE_VERSION,
+      items: currentStorage.items.map((entry) =>
+        entry.id === id ? updatedItem : entry,
+      ),
+    },
+    options?.storage,
+  )
 
   return updatedItem
 }
 
-export function deleteVocabularyItem(id: string): void {
-  const storage = readStorage()
+export function updateVocabularyKnowledgeState(
+  id: string,
+  direction: KnowledgeDimension,
+  state: KnowledgeState | null,
+  options?: VocabularyRepositoryOptions,
+): VocabularyItem {
+  if (
+    !isKnowledgeDimension(direction) ||
+    (state !== null && !isKnowledgeState(state))
+  ) {
+    throw new VocabularyRepositoryError(
+      'The vocabulary knowledge state is invalid.',
+    )
+  }
 
-  if (!storage.items.some((item) => item.id === id)) {
+  const currentStorage = readStorage(options?.storage)
+  const item = currentStorage.items.find((entry) => entry.id === id)
+
+  if (!item) {
     throw new VocabularyRepositoryError('The vocabulary entry was not found.')
   }
 
-  writeStorage({
-    ...storage,
-    items: storage.items.filter((item) => item.id !== id),
-  })
+  const nextKnowledge = structuredClone(item.knowledge)
+  if (state === null) {
+    delete nextKnowledge[direction]
+  } else {
+    nextKnowledge[direction] = structuredClone(state)
+  }
+
+  const updatedItem: VocabularyItem = {
+    ...item,
+    translations: [...item.translations],
+    languageData: item.languageData
+      ? structuredClone(item.languageData)
+      : undefined,
+    knowledge: nextKnowledge,
+    updatedAt: new Date().toISOString(),
+  }
+
+  writeStorage(
+    {
+      version: CURRENT_VOCABULARY_STORAGE_VERSION,
+      items: currentStorage.items.map((entry) =>
+        entry.id === id ? updatedItem : entry,
+      ),
+    },
+    options?.storage,
+  )
+
+  return updatedItem
+}
+
+export function deleteVocabularyItem(
+  id: string,
+  options?: VocabularyRepositoryOptions,
+): void {
+  const currentStorage = readStorage(options?.storage)
+
+  if (!currentStorage.items.some((item) => item.id === id)) {
+    throw new VocabularyRepositoryError('The vocabulary entry was not found.')
+  }
+
+  writeStorage(
+    {
+      version: CURRENT_VOCABULARY_STORAGE_VERSION,
+      items: currentStorage.items.filter((item) => item.id !== id),
+    },
+    options?.storage,
+  )
 }

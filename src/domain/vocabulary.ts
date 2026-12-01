@@ -1,3 +1,18 @@
+import {
+  isKnowledgeDimension,
+  isKnowledgeState,
+  type FsrsPersistedState,
+  type KnowledgeDimension,
+  type KnowledgeState,
+} from './srs'
+
+export {
+  isKnowledgeState,
+  type FsrsPersistedState,
+  type KnowledgeDimension,
+  type KnowledgeState,
+}
+
 export type LanguageSpecificValue =
   | string
   | string[]
@@ -23,19 +38,6 @@ export interface JapaneseLanguageData extends LanguageSpecificData {
   explanation?: string
   jlptLevel?: 'N5' | 'N4' | 'N3' | 'N2' | 'N1' | null
   examples?: JapaneseVocabularyExample[]
-}
-
-export type KnowledgeDimension =
-  | 'recognition'
-  | 'recall'
-  | 'reading'
-  | 'listening'
-  | 'writing'
-
-export interface KnowledgeState {
-  correctCount: number
-  incorrectCount: number
-  lastReviewedAt?: string
 }
 
 export type VocabularyKnowledge = Partial<
@@ -68,16 +70,8 @@ export interface CreateVocabularyItemInput {
 
 export type UpdateVocabularyItemInput = CreateVocabularyItemInput
 
-const knowledgeDimensions: KnowledgeDimension[] = [
-  'recognition',
-  'recall',
-  'reading',
-  'listening',
-  'writing',
-]
-
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isLanguageSpecificValue(value: unknown): value is LanguageSpecificValue {
@@ -103,24 +97,7 @@ function isLanguageSpecificData(
   )
 }
 
-function isKnowledgeState(value: unknown): value is KnowledgeState {
-  if (!isRecord(value)) {
-    return false
-  }
-
-  return (
-    typeof value.correctCount === 'number' &&
-    Number.isInteger(value.correctCount) &&
-    value.correctCount >= 0 &&
-    typeof value.incorrectCount === 'number' &&
-    Number.isInteger(value.incorrectCount) &&
-    value.incorrectCount >= 0 &&
-    (value.lastReviewedAt === undefined ||
-      typeof value.lastReviewedAt === 'string')
-  )
-}
-
-function isVocabularyKnowledge(
+export function isVocabularyKnowledge(
   value: unknown,
 ): value is VocabularyKnowledge {
   if (!isRecord(value)) {
@@ -129,8 +106,7 @@ function isVocabularyKnowledge(
 
   return Object.entries(value).every(
     ([dimension, state]) =>
-      knowledgeDimensions.includes(dimension as KnowledgeDimension) &&
-      isKnowledgeState(state),
+      isKnowledgeDimension(dimension) && isKnowledgeState(state),
   )
 }
 
