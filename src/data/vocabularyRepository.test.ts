@@ -1589,4 +1589,80 @@ describe('vocabularyRepository (Web Locks, WAL, Recoverable Undo & Concurrency)'
     expect(recoveredLegacy.item.knowledge.recall).toEqual(preFsrsCounters)
     expect(recoveredLegacy.item.knowledge.recall?.fsrs).toBeUndefined()
   })
+
+  it('[Phase 3.3 Review Idempotency] recovers a crashed Review WAL write idempotently on retry with the same operationId without duplicating ReviewLog entries', async () => {
+    const storage = new MemoryStorage()
+    const lockManager = createInMemoryLockManager()
+
+    const word = await createVocabularyItem(
+      { languageCode: 'ja', term: '本', translations: ['book'] },
+      { storage, lockManager },
+    )
+
+    // 1. Crash after Review WAL write before Vocabulary update
+    storage.failWritesForKeys.add(VOCABULARY_STORAGE_KEY)
+    await expect(
+      recordVocabularyReview({
+        operationId: 'op-idemp-review-1',
+        vocabularyId: word.id,
+        direction: 'recall',
+        rating: 'good',
+        now: '2026-12-10T10:00:00.000Z',
+        storage,
+        lockManager,
+      }),
+    ).rejects.toThrowError(VocabularyRepositoryError)
+
+    const rawLogsAfterWal = storage.getItem(REVIEW_LOG_STORAGE_KEY)
+    const writesAfterWal = storage.writeHistory.length
+
+    // 2. Unblock Vocabulary and retry same operationId -> heals Vocabulary ONLY (0 ReviewLog writes)
+    storage.failWritesForKeys.delete(VOCABULARY_STORAGE_KEY)
+    const recovered = await recordVocabularyReview({
+      operationId: 'op-idemp-review-1',
+      vocabularyId: word.id,
+      direction: 'recall',
+      rating: 'good',
+      now: '2026-12-10T10:00:00.000Z',
+      storage,
+      lockManager,
+    })
+
+    expect(recovered.reviewLogEntry.id).toBe('op-idemp-review-1')
+    expect(recovered.item.knowledge.recall?.lastReviewLogId).toBe(
+      'op-idemp-review-1',
+    )
+    expect(storage.getItem(REVIEW_LOG_STORAGE_KEY)).toBe(rawLogsAfterWal)
+    expect(storage.writeHistory.slice(writesAfterWal).map((w) => w.key)).toEqual([
+      VOCABULARY_STORAGE_KEY,
+    ])
+
+    // 3. Second retry after completion performs 0 writes to either storage key
+    const writesAfterRecovery = storage.writeHistory.length
+    const duplicate = await recordVocabularyReview({
+      operationId: 'op-idemp-review-1',
+      vocabularyId: word.id,
+      direction: 'recall',
+      rating: 'good',
+      now: '2026-12-10T10:00:00.000Z',
+      storage,
+      lockManager,
+    })
+    expect(duplicate.reviewLogEntry.id).toBe('op-idemp-review-1')
+    expect(storage.writeHistory).toHaveLength(writesAfterRecovery)
+
+    // 4. Reusing same operationId with a different rating is rejected with 0 writes
+    await expect(
+      recordVocabularyReview({
+        operationId: 'op-idemp-review-1',
+        vocabularyId: word.id,
+        direction: 'recall',
+        rating: 'again',
+        now: '2026-12-10T10:00:00.000Z',
+        storage,
+        lockManager,
+      }),
+    ).rejects.toThrowError(VocabularyRepositoryError)
+    expect(storage.writeHistory).toHaveLength(writesAfterRecovery)
+  })
 })

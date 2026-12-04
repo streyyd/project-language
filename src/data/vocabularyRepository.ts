@@ -719,6 +719,56 @@ export async function recordVocabularyReview(
           expectedOwner,
         )
 
+        // Idempotent retry / crash-recovery for an already-committed review operationId
+        const existingByOp = allLogs.find(
+          (entry) => entry.id === options.operationId,
+        )
+        if (existingByOp !== undefined) {
+          if (
+            existingByOp.vocabularyId !== options.vocabularyId ||
+            existingByOp.direction !== direction ||
+            existingByOp.rating !== options.rating ||
+            existingByOp.undoneAt !== undefined ||
+            reconciled.knowledgeState?.lastReviewLogId !== existingByOp.id
+          ) {
+            throw new VocabularyRepositoryError(
+              `A review log entry with id "${options.operationId}" already exists.`,
+            )
+          }
+
+          if (reconciled.status === 'up-to-date') {
+            return {
+              item: cloneVocabularyItem(item),
+              reviewLogEntry: structuredClone(existingByOp),
+              elapsedDays: existingByOp.elapsedDays,
+            }
+          }
+
+          // WAL already has this review; repair Vocabulary projection ONLY (zero ReviewLog writes)
+          const repairedItem = buildUpdatedItemWithKnowledge(
+            item,
+            direction,
+            existingByOp.nextKnowledgeState,
+          )
+
+          writeVocabularyStorageUnlocked(
+            lockToken,
+            {
+              version: CURRENT_VOCABULARY_STORAGE_VERSION,
+              items: currentStorage.items.map((entry) =>
+                entry.id === options.vocabularyId ? repairedItem : entry,
+              ),
+            },
+            options.storage,
+          )
+
+          return {
+            item: cloneVocabularyItem(repairedItem),
+            reviewLogEntry: structuredClone(existingByOp),
+            elapsedDays: existingByOp.elapsedDays,
+          }
+        }
+
         const reviewOutcome = reviewCard(
           {
             operationId: options.operationId,

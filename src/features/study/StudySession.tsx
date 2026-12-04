@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type { StudyRating } from './studySessionModel'
 import type { VocabularyItem } from '../../domain/vocabulary'
+import type { StudyRating } from './studySessionModel'
 import { StudyFlashcard } from './StudyFlashcard'
 import { useStudySession } from './useStudySession'
 
@@ -9,10 +9,22 @@ interface StudySessionProps {
   onSessionActiveChange: (isActive: boolean) => void
 }
 
-const ratingLabels: Record<StudyRating, { title: string; description: string }> = {
-  again: { title: 'Again', description: "Didn't remember" },
-  hard: { title: 'Hard', description: 'Remembered with difficulty' },
-  easy: { title: 'Easy', description: 'Remembered easily' },
+const RATING_CONFIG: ReadonlyArray<{
+  rating: StudyRating
+  title: string
+  shortcut: string
+}> = [
+  { rating: 'again', title: 'Again', shortcut: '1' },
+  { rating: 'hard', title: 'Hard', shortcut: '2' },
+  { rating: 'good', title: 'Good', shortcut: '3' },
+  { rating: 'easy', title: 'Easy', shortcut: '4' },
+]
+
+const SHORTCUT_TO_RATING: Record<string, StudyRating> = {
+  '1': 'again',
+  '2': 'hard',
+  '3': 'good',
+  '4': 'easy',
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -27,23 +39,24 @@ export function StudySession({
   study,
   onSessionActiveChange,
 }: StudySessionProps) {
-  const [showReadingHint, setShowReadingHint] = useState(false)
+  const [showContextHint, setShowContextHint] = useState(false)
   const headingRef = useRef<HTMLHeadingElement>(null)
-  const currentItem: VocabularyItem | undefined = study.currentCard?.item
+  const currentCard = study.currentCard
+  const currentItem: VocabularyItem | undefined = currentCard?.item
 
   useEffect(() => {
-    onSessionActiveChange(study.phase === 'session')
-  }, [onSessionActiveChange, study.phase])
+    onSessionActiveChange(study.phase === 'session' || study.isSubmitting)
+  }, [onSessionActiveChange, study.isSubmitting, study.phase])
 
   useEffect(() => {
     if (study.phase === 'session' && study.completedCards > 0) {
       headingRef.current?.focus()
     }
-  }, [study.currentCard?.item.id, study.completedCards, study.phase])
+  }, [currentItem?.id, study.completedCards, study.phase])
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (isEditableTarget(event.target)) {
+      if (isEditableTarget(event.target) || study.isSubmitting) {
         return
       }
 
@@ -53,13 +66,14 @@ export function StudySession({
       ) {
         event.preventDefault()
         study.revealAnswer()
+        return
       }
 
-      if (study.isAnswerRevealed && ['1', '2', '3'].includes(event.key)) {
+      const mappedRating = SHORTCUT_TO_RATING[event.key]
+      if (study.isAnswerRevealed && mappedRating) {
         event.preventDefault()
-        study.assess(
-          event.key === '1' ? 'again' : event.key === '2' ? 'hard' : 'easy',
-        )
+        setShowContextHint(false)
+        void study.submitRating(mappedRating)
       }
     }
 
@@ -67,21 +81,25 @@ export function StudySession({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [study])
 
-  if (!currentItem) {
+  if (!currentCard || !currentItem) {
     return null
   }
 
-  function assess(rating: StudyRating) {
-    setShowReadingHint(false)
-    study.assess(rating)
+  function handleRate(rating: StudyRating) {
+    setShowContextHint(false)
+    void study.submitRating(rating)
   }
 
   return (
     <section className="study-session">
       <div className="study-session-header">
         <div>
-          <p className="eyebrow">Study session</p>
-          <h2>Recall the meaning</h2>
+          <p className="eyebrow">
+            {study.mode === 'repeat-missed'
+              ? 'Missed words session'
+              : 'Active recall'}
+          </p>
+          <h2>Recall the Japanese word</h2>
         </div>
         <span className="study-position">
           {study.currentPosition} / {study.totalCards}
@@ -100,32 +118,71 @@ export function StudySession({
       </div>
 
       <StudyFlashcard
-        key={currentItem.id}
+        key={`${currentItem.id}-${study.currentIndex}`}
         item={currentItem}
+        queueKind={currentCard.queueKind}
         isAnswerRevealed={study.isAnswerRevealed}
-        showReadingHint={showReadingHint}
-        onToggleReadingHint={() => setShowReadingHint((visible) => !visible)}
+        showContextHint={showContextHint}
+        onToggleContextHint={() => setShowContextHint((visible) => !visible)}
         onReveal={study.revealAnswer}
         headingRef={headingRef}
-        isNewCard={study.completedCards > 0}
+        isTransitionCard={study.completedCards > 0}
+        disabled={study.isSubmitting}
       />
+
+      {study.persistenceError && (
+        <div className="study-error-banner" role="alert">
+          <div>
+            <strong>Could not save your review</strong>
+            <p>{study.persistenceError}</p>
+          </div>
+          {study.failedAttempt && (
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={study.isSubmitting}
+              onClick={() => void study.retryFailedReview()}
+            >
+              {study.isSubmitting ? 'Saving...' : 'Retry saving'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {study.previewError && (
+        <p className="study-preview-warning" role="status">
+          {study.previewError}
+        </p>
+      )}
 
       {!study.isAnswerRevealed ? (
         <p className="study-keyboard-hint">Press Enter or Space to reveal</p>
       ) : (
-        <div className="study-assessment" aria-label="Rate your recall">
-          {(Object.keys(ratingLabels) as StudyRating[]).map((rating) => (
-            <button
-              className={`study-rating-button study-rating-${rating}`}
-              key={rating}
-              type="button"
-              onClick={() => assess(rating)}
-            >
-              <strong>{ratingLabels[rating].title}</strong>
-              <span>{ratingLabels[rating].description}</span>
-              <kbd>{rating === 'again' ? '1' : rating === 'hard' ? '2' : '3'}</kbd>
-            </button>
-          ))}
+        <div
+          className="study-assessment"
+          aria-label="Rate your recall"
+          aria-busy={study.isSubmitting}
+        >
+          {RATING_CONFIG.map(({ rating, title, shortcut }) => {
+            const intervalLabel = study.ratingIntervals?.[rating] ?? '—'
+            return (
+              <button
+                className={`study-rating-button study-rating-${rating}`}
+                key={rating}
+                type="button"
+                disabled={study.isSubmitting}
+                onClick={() => handleRate(rating)}
+              >
+                <strong>{title}</strong>
+                <span className="study-rating-interval">
+                  {study.isSubmitting && study.failedAttempt?.rating === rating
+                    ? 'Saving...'
+                    : intervalLabel}
+                </span>
+                <kbd>{shortcut}</kbd>
+              </button>
+            )
+          })}
         </div>
       )}
     </section>

@@ -1,88 +1,95 @@
-import type {
-  JapaneseLanguageData,
-  JapaneseVocabularyExample,
-  VocabularyItem,
-} from '../../domain/vocabulary'
+import type { VocabularyItem } from '../../domain/vocabulary'
+import { extractActiveRecallCardContent } from './studyQueue'
 
 interface StudyAnswerProps {
   item: VocabularyItem
 }
 
-function getJapaneseData(item: VocabularyItem): JapaneseLanguageData {
-  const data = item.languageData
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return {}
-  }
-  return data as JapaneseLanguageData
-}
-
-function getExamples(data: JapaneseLanguageData): JapaneseVocabularyExample[] {
-  return Array.isArray(data.examples)
-    ? data.examples.filter(
-        (example): example is JapaneseVocabularyExample =>
-          typeof example === 'object' &&
-          example !== null &&
-          typeof example.sentence === 'string' &&
-          typeof example.reading === 'string' &&
-          typeof example.translation === 'string',
-      )
-    : []
-}
-
 export function StudyAnswer({ item }: StudyAnswerProps) {
-  const data = getJapaneseData(item)
-  const examples = getExamples(data)
+  const content = extractActiveRecallCardContent(item)
 
   return (
     <div className="study-answer">
-      <div className="study-answer-heading">
-        <span className="study-answer-label">Answer</span>
-        <strong>{item.term}</strong>
-      </div>
+      <div className="study-answer-primary">
+        <span className="study-answer-label">Japanese</span>
+        <strong className="study-answer-term" lang="ja">
+          {content.term}
+        </strong>
 
-      {item.reading && (
-        <div className="study-answer-reading">
-          <span>Reading</span>
-          <strong>{item.reading}</strong>
-        </div>
-      )}
+        {(content.reading || content.romaji) && (
+          <div className="study-answer-phonetics">
+            {content.reading && (
+              <div className="study-answer-reading">
+                <span>Reading</span>
+                <strong lang="ja">{content.reading}</strong>
+              </div>
+            )}
+            {content.romaji && (
+              <div className="study-answer-romaji">
+                <span>Romaji</span>
+                <strong>{content.romaji}</strong>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="study-answer-section">
-        <span>Translation</span>
-        <p>{item.translations.join(', ')}</p>
+        <span>Meaning</span>
+        <p className="study-answer-translations">
+          {content.translations.join(', ')}
+        </p>
       </div>
 
-      {typeof data.partOfSpeech === 'string' && data.partOfSpeech && (
+      {content.partsOfSpeech.length > 0 && (
         <div className="study-answer-section">
           <span>Part of speech</span>
-          <p>{data.partOfSpeech}</p>
+          <ul className="study-pos-list study-pos-list-left">
+            {content.partsOfSpeech.map((pos) => (
+              <li className="study-pos-tag" key={pos}>
+                {pos}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
-      {typeof data.explanation === 'string' && data.explanation && (
+      {content.explanation && (
         <div className="study-answer-section">
-          <span>Usage</span>
-          <p>{data.explanation}</p>
+          <span>Explanation</span>
+          <p className="study-answer-long-text">{content.explanation}</p>
         </div>
       )}
 
-      {examples.length > 0 && (
+      {content.note && (
+        <div className="study-answer-section">
+          <span>Note</span>
+          <p className="study-answer-long-text">{content.note}</p>
+        </div>
+      )}
+
+      {content.examples.length > 0 && (
         <div className="study-examples">
           <span>Examples</span>
-          {examples.map((example, index) => (
-            <div className="study-example" key={`${example.sentence}-${index}`}>
-              <strong>{example.sentence}</strong>
-              <small>{example.reading}</small>
+          {content.examples.map((example, index) => (
+            <div
+              className="study-example"
+              key={`${example.sentence}-${index}`}
+            >
+              <strong lang="ja">{example.sentence}</strong>
+              {example.reading && <small lang="ja">{example.reading}</small>}
               <p>{example.translation}</p>
             </div>
           ))}
         </div>
       )}
 
-      {!examples.length && item.example && (
+      {content.fallbackExample && (
         <div className="study-answer-section">
           <span>Example</span>
-          <p>{item.example}</p>
+          <p className="study-answer-long-text" lang="ja">
+            {content.fallbackExample}
+          </p>
         </div>
       )}
     </div>

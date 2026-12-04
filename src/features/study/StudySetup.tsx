@@ -1,65 +1,35 @@
-import { useMemo, useState } from 'react'
-import type { VocabularyItem } from '../../domain/vocabulary'
-import { StudySelectionList } from './StudySelectionList'
+import type { RecallStudyQueue } from './studyQueue'
 
 interface StudySetupProps {
-  items: VocabularyItem[]
-  onStart: (items: VocabularyItem[]) => void
+  totalVocabularyCount: number
+  queue: RecallStudyQueue
+  onStart: () => void
   onNavigateToAddWords: () => void
+  onNavigateToLibrary: () => void
+}
+
+function formatNextDueLabel(iso: string): string {
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) {
+    return iso
+  }
+
+  return parsed.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  })
 }
 
 export function StudySetup({
-  items,
+  totalVocabularyCount,
+  queue,
   onStart,
   onNavigateToAddWords,
+  onNavigateToLibrary,
 }: StudySetupProps) {
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set(items.map((item) => item.id)),
-  )
-  const [searchQuery, setSearchQuery] = useState('')
-  const [selectionMode, setSelectionMode] = useState<'all' | 'specific'>('all')
-
-  const filteredItems = useMemo(() => {
-    const query = searchQuery.trim().toLocaleLowerCase()
-    if (!query) {
-      return items
-    }
-
-    return items.filter((item) =>
-      [item.term, item.reading, ...item.translations]
-        .filter(Boolean)
-        .some((value) => value?.toLocaleLowerCase().includes(query)),
-    )
-  }, [items, searchQuery])
-
-  function toggleItem(id: string) {
-    setSelectionMode('specific')
-    setSelectedIds((currentIds) => {
-      const nextIds = new Set(currentIds)
-      if (nextIds.has(id)) {
-        nextIds.delete(id)
-      } else {
-        nextIds.add(id)
-      }
-      return nextIds
-    })
-  }
-
-  function selectAll() {
-    setSelectionMode('all')
-    setSelectedIds(new Set(items.map((item) => item.id)))
-  }
-
-  function clearSelection() {
-    setSelectionMode('specific')
-    setSelectedIds(new Set())
-  }
-
-  function startSession() {
-    onStart(items.filter((item) => selectedIds.has(item.id)))
-  }
-
-  if (!items.length) {
+  if (totalVocabularyCount === 0) {
     return (
       <section className="study-empty">
         <div className="empty-section-icon" aria-hidden="true">
@@ -68,10 +38,53 @@ export function StudySetup({
         </div>
         <p className="eyebrow">Ready when you are</p>
         <h2>Your study library is empty.</h2>
-        <p>Add a few Japanese words first, then come back to practice recalling them.</p>
-        <button className="button button-primary" type="button" onClick={onNavigateToAddWords}>
+        <p>
+          Add a few Japanese words with English meanings first, then come back
+          to practice Active Recall.
+        </p>
+        <button
+          className="button button-primary"
+          type="button"
+          onClick={onNavigateToAddWords}
+        >
           Add words
         </button>
+      </section>
+    )
+  }
+
+  if (queue.totalEligibleCount === 0) {
+    return (
+      <section className="study-empty">
+        <div className="empty-section-icon" aria-hidden="true">
+          <span />
+          <span />
+        </div>
+        <p className="eyebrow">Active Recall</p>
+        <h2>You are all caught up.</h2>
+        <p>
+          No Japanese Recall cards are due right now, and there are no new cards
+          waiting.
+          {queue.nextDueAt
+            ? ` Next scheduled review: ${formatNextDueLabel(queue.nextDueAt)}.`
+            : ''}
+        </p>
+        <div className="study-empty-actions">
+          <button
+            className="button button-primary"
+            type="button"
+            onClick={onNavigateToAddWords}
+          >
+            Add more words
+          </button>
+          <button
+            className="button button-secondary"
+            type="button"
+            onClick={onNavigateToLibrary}
+          >
+            Go to Library
+          </button>
+        </div>
       </section>
     )
   }
@@ -79,79 +92,49 @@ export function StudySetup({
   return (
     <section className="study-setup">
       <div className="study-intro">
-        <p className="eyebrow">Recall practice</p>
-        <h2>What would you like to study?</h2>
-        <p>Choose all your words or focus on a smaller set for this session.</p>
+        <p className="eyebrow">Active Recall · FSRS</p>
+        <h2>Ready for Japanese Recall?</h2>
+        <p>
+          See each English meaning, recall the Japanese word from memory, and
+          rate how well you remembered it.
+        </p>
       </div>
 
-      <div className="study-setup-summary">
+      <div className="study-setup-summary" aria-label="Recall queue counts">
         <div>
-          <strong>{items.length}</strong>
-          <span>available</span>
+          <strong>{queue.dueCount}</strong>
+          <span>Due</span>
         </div>
         <div>
-          <strong>{selectedIds.size}</strong>
-          <span>selected</span>
+          <strong>{queue.newCount}</strong>
+          <span>New</span>
         </div>
-      </div>
-
-      <div className="study-mode-options" aria-label="Study selection mode">
-        <button
-          className={selectionMode === 'all' ? 'is-active' : ''}
-          type="button"
-          onClick={selectAll}
-        >
-          Study all
-        </button>
-        <button
-          className={selectionMode === 'specific' ? 'is-active' : ''}
-          type="button"
-          onClick={() => setSelectionMode('specific')}
-        >
-          Choose specific words
-        </button>
-      </div>
-
-      <div className="study-selection-toolbar">
-        <label className="search-field">
-          <span aria-hidden="true">⌕</span>
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder="Search words"
-            aria-label="Search study words"
-          />
-        </label>
-        <div className="study-selection-actions">
-          <button type="button" onClick={selectAll}>Select all</button>
-          <button type="button" onClick={clearSelection}>Clear</button>
+        <div>
+          <strong>{queue.totalEligibleCount}</strong>
+          <span>Total ready</span>
         </div>
+        {queue.scheduledCount > 0 && (
+          <div>
+            <strong>{queue.scheduledCount}</strong>
+            <span>Scheduled later</span>
+          </div>
+        )}
       </div>
-
-      {filteredItems.length ? (
-        <StudySelectionList
-          items={filteredItems}
-          selectedIds={selectedIds}
-          onToggle={toggleItem}
-        />
-      ) : (
-        <p className="study-no-results">No words match your search.</p>
-      )}
 
       <div className="study-setup-footer">
         <span>
-          {selectedIds.size
-            ? `${selectedIds.size} ${selectedIds.size === 1 ? 'word' : 'words'} ready to study`
-            : 'Select at least one word to begin'}
+          {queue.dueCount > 0 && queue.newCount > 0
+            ? `${queue.dueCount} due and ${queue.newCount} new cards in this session`
+            : queue.dueCount > 0
+              ? `${queue.dueCount} due ${queue.dueCount === 1 ? 'card' : 'cards'} ready for review`
+              : `${queue.newCount} new ${queue.newCount === 1 ? 'card' : 'cards'} ready to learn`}
         </span>
         <button
           className="button button-primary"
           type="button"
-          disabled={!selectedIds.size}
-          onClick={startSession}
+          onClick={onStart}
         >
-          Start session
+          Start Recall session
         </button>
       </div>
     </section>

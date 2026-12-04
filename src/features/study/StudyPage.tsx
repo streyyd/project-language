@@ -1,12 +1,13 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { AppRoute } from '../../app/navigation'
+import { getVocabularyItems } from '../../data/vocabularyRepository'
 import { useVocabularyLibrary } from '../vocabulary/useVocabularyLibrary'
+import { WritingPage } from '../writing/WritingPage'
+import { buildRecallStudyQueue } from './studyQueue'
 import { StudySession } from './StudySession'
 import { StudySetup } from './StudySetup'
 import { StudySummary } from './StudySummary'
 import { useStudySession } from './useStudySession'
-import type { VocabularyItem } from '../../domain/vocabulary'
-import { useEffect, useState } from 'react'
-import { WritingPage } from '../writing/WritingPage'
 
 interface StudyPageProps {
   onNavigate: (route: AppRoute) => void
@@ -18,31 +19,76 @@ export function StudyPage({
   onSessionActiveChange,
 }: StudyPageProps) {
   const library = useVocabularyLibrary('')
-  const study = useStudySession()
-  const [sessionItems, setSessionItems] = useState<VocabularyItem[]>([])
-  const [studyMode, setStudyMode] = useState<'activities' | 'flashcards' | 'writing'>('activities')
+  const [studyMode, setStudyMode] = useState<
+    'activities' | 'flashcards' | 'writing'
+  >('activities')
+  const [queueReferenceNow, setQueueReferenceNow] = useState<Date>(
+    () => new Date(),
+  )
+
+  const handleReviewPersisted = useCallback(() => {
+    library.reload()
+  }, [library])
+
+  const study = useStudySession({
+    onReviewPersisted: handleReviewPersisted,
+  })
 
   useEffect(() => {
     if (studyMode === 'flashcards') {
-      onSessionActiveChange(study.phase === 'session')
+      onSessionActiveChange(study.phase === 'session' || study.isSubmitting)
     } else {
       onSessionActiveChange(false)
     }
-  }, [onSessionActiveChange, study.phase, studyMode])
+  }, [onSessionActiveChange, study.isSubmitting, study.phase, studyMode])
 
-  function startSession(items: VocabularyItem[]) {
-    setSessionItems(items)
-    study.startSession(items)
+  const recallQueue = useMemo(
+    () =>
+      buildRecallStudyQueue(library.items, {
+        now: queueReferenceNow,
+        targetLanguageCode: 'ja',
+      }),
+    [library.items, queueReferenceNow],
+  )
+
+  function openRecallQueue() {
+    setQueueReferenceNow(new Date())
+    library.reload()
+    setStudyMode('flashcards')
+  }
+
+  function startRecallSession() {
+    const freshItems = getVocabularyItems()
+    const freshQueue = buildRecallStudyQueue(freshItems, {
+      now: new Date(),
+      targetLanguageCode: 'ja',
+    })
+    study.startSession(freshQueue.cards, 'standard')
   }
 
   function backToSetup() {
+    if (study.isSubmitting) {
+      return
+    }
     study.resetSession()
+    setQueueReferenceNow(new Date())
+    library.reload()
     setStudyMode('flashcards')
     onSessionActiveChange(false)
   }
 
-  function studyAgain() {
-    study.startSession(sessionItems)
+  function repeatMissedWords() {
+    if (!study.summary || study.summary.missedItems.length === 0) {
+      return
+    }
+
+    const freshById = new Map(
+      getVocabularyItems().map((item) => [item.id, item] as const),
+    )
+    const freshMissedItems = study.summary.missedItems.map(
+      (missed) => freshById.get(missed.id) ?? missed,
+    )
+    study.startRepeatMissedSession(freshMissedItems)
   }
 
   if (studyMode === 'writing') {
@@ -67,14 +113,21 @@ export function StudyPage({
           <button
             className="study-activity-card"
             type="button"
-            onClick={() => setStudyMode('flashcards')}
+            onClick={openRecallQueue}
           >
-            <span className="study-activity-mark" aria-hidden="true">Aa</span>
+            <span className="study-activity-mark" aria-hidden="true">
+              Aa
+            </span>
             <div>
-              <strong>Flashcards</strong>
-              <p>Recall translations and meanings from your vocabulary.</p>
+              <strong>Active Recall</strong>
+              <p>
+                Recall Japanese words from their English meanings with FSRS
+                spaced repetition.
+              </p>
             </div>
-            <span className="study-activity-arrow" aria-hidden="true">→</span>
+            <span className="study-activity-arrow" aria-hidden="true">
+              →
+            </span>
           </button>
 
           <button
@@ -82,12 +135,19 @@ export function StudyPage({
             type="button"
             onClick={() => setStudyMode('writing')}
           >
-            <span className="study-activity-mark study-activity-mark-cjk" aria-hidden="true">あ</span>
+            <span
+              className="study-activity-mark study-activity-mark-cjk"
+              aria-hidden="true"
+            >
+              あ
+            </span>
             <div>
               <strong>Writing Practice</strong>
               <p>Study and practice Japanese Hiragana stroke order.</p>
             </div>
-            <span className="study-activity-arrow" aria-hidden="true">→</span>
+            <span className="study-activity-arrow" aria-hidden="true">
+              →
+            </span>
           </button>
         </div>
       </section>
@@ -100,7 +160,11 @@ export function StudyPage({
         <p className="eyebrow">Study unavailable</p>
         <h2>We could not load your vocabulary.</h2>
         <p>{library.error}</p>
-        <button className="button button-secondary" type="button" onClick={library.reload}>
+        <button
+          className="button button-secondary"
+          type="button"
+          onClick={library.reload}
+        >
           Try again
         </button>
       </section>
@@ -120,18 +184,24 @@ export function StudyPage({
     return (
       <StudySummary
         summary={study.summary}
-        onStudyAgain={studyAgain}
+        onRepeatMissed={repeatMissedWords}
         onBackToSetup={backToSetup}
         onGoToLibrary={() => onNavigate('library')}
       />
     )
   }
 
+  const japaneseVocabularyCount = library.items.filter(
+    (item) => item.languageCode.trim().toLowerCase() === 'ja',
+  ).length
+
   return (
     <StudySetup
-      items={library.items}
-      onStart={startSession}
+      totalVocabularyCount={japaneseVocabularyCount}
+      queue={recallQueue}
+      onStart={startRecallSession}
       onNavigateToAddWords={() => onNavigate('add-words')}
+      onNavigateToLibrary={() => onNavigate('library')}
     />
   )
 }
