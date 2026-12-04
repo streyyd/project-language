@@ -99,15 +99,34 @@ function isLanguageSpecificData(
 
 export function isVocabularyKnowledge(
   value: unknown,
+  expectedVocabularyId?: string,
 ): value is VocabularyKnowledge {
   if (!isRecord(value)) {
     return false
   }
 
-  return Object.entries(value).every(
-    ([dimension, state]) =>
-      isKnowledgeDimension(dimension) && isKnowledgeState(state),
-  )
+  return Object.entries(value).every(([dimension, state]) => {
+    if (!isKnowledgeDimension(dimension) || !isKnowledgeState(state)) {
+      return false
+    }
+
+    if (
+      state.fsrs?.direction !== undefined &&
+      state.fsrs.direction !== dimension
+    ) {
+      return false
+    }
+
+    if (
+      expectedVocabularyId !== undefined &&
+      state.fsrs?.vocabularyId !== undefined &&
+      state.fsrs.vocabularyId !== expectedVocabularyId
+    ) {
+      return false
+    }
+
+    return true
+  })
 }
 
 export function isVocabularyItem(value: unknown): value is VocabularyItem {
@@ -127,7 +146,7 @@ export function isVocabularyItem(value: unknown): value is VocabularyItem {
     (value.note === undefined || typeof value.note === 'string') &&
     (value.languageData === undefined ||
       isLanguageSpecificData(value.languageData)) &&
-    isVocabularyKnowledge(value.knowledge) &&
+    isVocabularyKnowledge(value.knowledge, value.id) &&
     typeof value.createdAt === 'string' &&
     typeof value.updatedAt === 'string'
   )

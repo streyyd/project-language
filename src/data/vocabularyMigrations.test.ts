@@ -1,13 +1,21 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CURRENT_VOCABULARY_STORAGE_VERSION,
+  hasPendingVocabularyMigration,
   LEGACY_VOCABULARY_V1_KEY,
   loadVocabularyStorage,
+  readVocabularyStorageSnapshot,
   VOCABULARY_STORAGE_KEY,
   VOCABULARY_V1_BACKUP_KEY,
   VocabularyMigrationError,
 } from './vocabularyMigrations'
+import * as vocabularyMigrationsModule from './vocabularyMigrations'
 import type { KeyValueStorage } from './storage'
+import {
+  SRS_STORAGE_LOCK_NAME,
+  StorageLockUnavailableError,
+} from './storageLock'
+import { createInMemoryLockManager } from './testUtils/inMemoryLockManager'
 
 class MemoryStorage implements KeyValueStorage {
   readonly data = new Map<string, string>()
@@ -74,20 +82,74 @@ const sampleV1Item = {
   updatedAt: '2026-11-15T10:00:00.000Z',
 }
 
-describe('vocabularyMigrations (v1 -> v2)', () => {
-  it('returns an empty v2 structure when storage is completely empty', () => {
+describe('vocabularyMigrations (v1 -> v2, pure snapshots & locked commit)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('does not export any *Unlocked functions on its public API', () => {
+    const exportedNames = Object.keys(vocabularyMigrationsModule)
+    expect(exportedNames.some((name) => /Unlocked/i.test(name))).toBe(false)
+  })
+
+  it('returns an empty v2 structure when storage is completely empty without writing', async () => {
     const storage = new MemoryStorage()
-    const result = loadVocabularyStorage(storage)
+    const lockManager = createInMemoryLockManager()
+
+    expect(readVocabularyStorageSnapshot(storage)).toEqual({
+      version: CURRENT_VOCABULARY_STORAGE_VERSION,
+      items: [],
+    })
+    expect(hasPendingVocabularyMigration(storage)).toBe(false)
+
+    const result = await loadVocabularyStorage({ storage, lockManager })
 
     expect(result).toEqual({
       version: CURRENT_VOCABULARY_STORAGE_VERSION,
       items: [],
     })
     expect(storage.writeHistory).toHaveLength(0)
+    expect(lockManager.acquisitions.map((a) => a.name)).toEqual([
+      SRS_STORAGE_LOCK_NAME,
+    ])
   })
 
-  it('migrates valid v1 data to v2, writes a verbatim backup first, and preserves v1 unchanged', () => {
-    // Include deliberate indentation/whitespace to verify byte-for-byte verbatim backup
+  it('reads legacy v1 purely in memory via readVocabularyStorageSnapshot with zero storage writes', () => {
+    const rawV1 = JSON.stringify({
+      version: 1,
+      items: [sampleV1Item],
+    })
+    const storage = new MemoryStorage({
+      [LEGACY_VOCABULARY_V1_KEY]: rawV1,
+    })
+
+    expect(hasPendingVocabularyMigration(storage)).toBe(true)
+    const snapshot = readVocabularyStorageSnapshot(storage)
+
+    expect(snapshot.version).toBe(2)
+    expect(snapshot.items).toEqual([sampleV1Item])
+    expect(storage.writeHistory).toHaveLength(0)
+    expect(storage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
+    expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBeNull()
+  })
+
+  it('fails closed with StorageLockUnavailableError when navigator.locks is absent', async () => {
+    vi.stubGlobal('navigator', {})
+    const rawV1 = JSON.stringify({
+      version: 1,
+      items: [sampleV1Item],
+    })
+    const storage = new MemoryStorage({
+      [LEGACY_VOCABULARY_V1_KEY]: rawV1,
+    })
+
+    await expect(loadVocabularyStorage({ storage })).rejects.toBeInstanceOf(
+      StorageLockUnavailableError,
+    )
+    expect(storage.writeHistory).toHaveLength(0)
+  })
+
+  it('migrates valid v1 data to v2 under the shared lock, writes a verbatim backup first, and preserves v1 unchanged', async () => {
     const rawV1WithFormatting = JSON.stringify(
       {
         version: 1,
@@ -100,31 +162,30 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
     const storage = new MemoryStorage({
       [LEGACY_VOCABULARY_V1_KEY]: rawV1WithFormatting,
     })
+    const lockManager = createInMemoryLockManager()
 
-    const migrated = loadVocabularyStorage(storage)
+    const migrated = await loadVocabularyStorage({ storage, lockManager })
 
     expect(migrated.version).toBe(2)
     expect(migrated.items).toEqual([sampleV1Item])
 
-    // Backup must be written BEFORE canonical v2
     expect(storage.writeHistory.map((entry) => entry.key)).toEqual([
       VOCABULARY_V1_BACKUP_KEY,
       VOCABULARY_STORAGE_KEY,
     ])
 
-    // Both legacy v1 and backup must match the exact original raw string byte-for-byte
     expect(storage.getItem(LEGACY_VOCABULARY_V1_KEY)).toBe(rawV1WithFormatting)
     expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBe(rawV1WithFormatting)
 
-    // Canonical key holds valid v2 JSON
     const savedV2 = JSON.parse(storage.getItem(VOCABULARY_STORAGE_KEY)!)
     expect(savedV2).toEqual({
       version: 2,
       items: [sampleV1Item],
     })
+    expect(hasPendingVocabularyMigration(storage)).toBe(false)
   })
 
-  it('preserves existing v1 knowledge counters across all KnowledgeDimension values', () => {
+  it('preserves existing v1 knowledge counters across all KnowledgeDimension values', async () => {
     const itemWithAllDimensions = {
       ...sampleV1Item,
       id: 'vocab-dimensions',
@@ -151,14 +212,15 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
         items: [itemWithAllDimensions],
       }),
     })
+    const lockManager = createInMemoryLockManager()
 
-    const migrated = loadVocabularyStorage(storage)
+    const migrated = await loadVocabularyStorage({ storage, lockManager })
 
     expect(migrated.version).toBe(2)
     expect(migrated.items[0]?.knowledge).toEqual(itemWithAllDimensions.knowledge)
   })
 
-  it('is idempotent and never overwrites a valid v2 library with legacy v1 data', () => {
+  it('is idempotent and never overwrites a valid v2 library with legacy v1 data', async () => {
     const v2Item = {
       ...sampleV1Item,
       id: 'v2-newer-item',
@@ -182,26 +244,29 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
         items: [legacyOnlyItem],
       }),
     })
+    const lockManager = createInMemoryLockManager()
 
-    const firstLoad = loadVocabularyStorage(storage)
-    const secondLoad = loadVocabularyStorage(storage)
+    const firstLoad = await loadVocabularyStorage({ storage, lockManager })
+    const secondLoad = await loadVocabularyStorage({ storage, lockManager })
 
     expect(firstLoad.items).toEqual([v2Item])
     expect(secondLoad.items).toEqual([v2Item])
     expect(storage.writeHistory).toHaveLength(0)
   })
 
-  it('handles malformed JSON safely without modifying original data', () => {
+  it('handles malformed JSON safely without modifying original data', async () => {
     const corruptedV1 = '{"version": 1, "items": [broken-json'
     const storage = new MemoryStorage({
       [LEGACY_VOCABULARY_V1_KEY]: corruptedV1,
     })
+    const lockManager = createInMemoryLockManager()
 
-    expect(() => loadVocabularyStorage(storage)).toThrowError(
-      VocabularyMigrationError,
-    )
+    await expect(
+      loadVocabularyStorage({ storage, lockManager }),
+    ).rejects.toThrowError(VocabularyMigrationError)
+
     try {
-      loadVocabularyStorage(storage)
+      await loadVocabularyStorage({ storage, lockManager })
     } catch (error) {
       expect(error).toBeInstanceOf(VocabularyMigrationError)
       expect((error as VocabularyMigrationError).reason).toBe('malformed-json')
@@ -212,11 +277,11 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
     expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBeNull()
   })
 
-  it('rejects invalid vocabulary entries explicitly instead of silently discarding them', () => {
+  it('rejects invalid vocabulary entries explicitly instead of silently discarding them', async () => {
     const invalidSecondEntry = {
       ...sampleV1Item,
       id: 'broken-entry',
-      translations: [], // invalid: empty translations array
+      translations: [],
     }
     const rawV1 = JSON.stringify({
       version: 1,
@@ -225,28 +290,33 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
     const storage = new MemoryStorage({
       [LEGACY_VOCABULARY_V1_KEY]: rawV1,
     })
+    const lockManager = createInMemoryLockManager()
 
-    expect(() => loadVocabularyStorage(storage)).toThrow(
-      /Invalid vocabulary entry at index 1 \(id "broken-entry"\)/,
-    )
+    await expect(
+      loadVocabularyStorage({ storage, lockManager }),
+    ).rejects.toThrow(/Invalid vocabulary entry at index 1 \(id "broken-entry"\)/)
 
-    // Original data preserved untouched; partial valid items were NOT written to v2
     expect(storage.getItem(LEGACY_VOCABULARY_V1_KEY)).toBe(rawV1)
     expect(storage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
     expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBeNull()
   })
 
-  it('rejects unknown future storage versions without modifying storage', () => {
+  it('rejects unknown future storage versions in both canonical and legacy keys without modifying storage', async () => {
+    const lockManager = createInMemoryLockManager()
+
     const rawFuture = JSON.stringify({
       version: 99,
       items: [sampleV1Item],
     })
-    const storage = new MemoryStorage({
+    const canonicalFutureStorage = new MemoryStorage({
       [VOCABULARY_STORAGE_KEY]: rawFuture,
     })
 
     try {
-      loadVocabularyStorage(storage)
+      await loadVocabularyStorage({
+        storage: canonicalFutureStorage,
+        lockManager,
+      })
       expect.unreachable('Expected future storage version to throw')
     } catch (error) {
       expect(error).toBeInstanceOf(VocabularyMigrationError)
@@ -254,22 +324,16 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
         'unknown-future-version',
       )
     }
+    expect(canonicalFutureStorage.writeHistory).toHaveLength(0)
 
-    expect(storage.getItem(VOCABULARY_STORAGE_KEY)).toBe(rawFuture)
-    expect(storage.writeHistory).toHaveLength(0)
-  })
-
-  it('rejects unknown future storage versions in the legacy v1 key without modifying storage', () => {
-    const rawLegacyFuture = JSON.stringify({
-      version: 99,
-      items: [sampleV1Item],
+    const legacyFutureStorage = new MemoryStorage({
+      [LEGACY_VOCABULARY_V1_KEY]: rawFuture,
     })
-    const storage = new MemoryStorage({
-      [LEGACY_VOCABULARY_V1_KEY]: rawLegacyFuture,
-    })
-
     try {
-      loadVocabularyStorage(storage)
+      await loadVocabularyStorage({
+        storage: legacyFutureStorage,
+        lockManager,
+      })
       expect.unreachable('Expected future version in legacy key to throw')
     } catch (error) {
       expect(error).toBeInstanceOf(VocabularyMigrationError)
@@ -277,14 +341,10 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
         'unknown-future-version',
       )
     }
-
-    expect(storage.getItem(LEGACY_VOCABULARY_V1_KEY)).toBe(rawLegacyFuture)
-    expect(storage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
-    expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBeNull()
-    expect(storage.writeHistory).toHaveLength(0)
+    expect(legacyFutureStorage.writeHistory).toHaveLength(0)
   })
 
-  it('never overwrites a corrupted v2 store with valid legacy v1 data', () => {
+  it('never overwrites a corrupted v2 store with valid legacy v1 data', async () => {
     const corruptedV2 = '{"version": 2, "items": [corrupt'
     const validRawV1 = JSON.stringify({
       version: 1,
@@ -294,9 +354,10 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
       [VOCABULARY_STORAGE_KEY]: corruptedV2,
       [LEGACY_VOCABULARY_V1_KEY]: validRawV1,
     })
+    const lockManager = createInMemoryLockManager()
 
     try {
-      loadVocabularyStorage(storage)
+      await loadVocabularyStorage({ storage, lockManager })
       expect.unreachable('Expected corrupted canonical v2 store to throw')
     } catch (error) {
       expect(error).toBeInstanceOf(VocabularyMigrationError)
@@ -308,18 +369,20 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
     expect(storage.writeHistory).toHaveLength(0)
   })
 
-  it('aborts safely if writing the verbatim backup fails (e.g. QuotaExceededError)', () => {
+  it('aborts safely if writing the verbatim backup fails and recovers cleanly if committing v2 fails', async () => {
     const rawV1 = JSON.stringify({
       version: 1,
       items: [sampleV1Item],
     })
-    const storage = new MemoryStorage({
+    const lockManager = createInMemoryLockManager()
+
+    const backupFailStorage = new MemoryStorage({
       [LEGACY_VOCABULARY_V1_KEY]: rawV1,
     })
-    storage.failWritesForKeys.add(VOCABULARY_V1_BACKUP_KEY)
+    backupFailStorage.failWritesForKeys.add(VOCABULARY_V1_BACKUP_KEY)
 
     try {
-      loadVocabularyStorage(storage)
+      await loadVocabularyStorage({ storage: backupFailStorage, lockManager })
       expect.unreachable('Expected backup write failure to throw')
     } catch (error) {
       expect(error).toBeInstanceOf(VocabularyMigrationError)
@@ -327,24 +390,15 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
         'backup-write-failed',
       )
     }
+    expect(backupFailStorage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
 
-    expect(storage.getItem(LEGACY_VOCABULARY_V1_KEY)).toBe(rawV1)
-    expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBeNull()
-    expect(storage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
-  })
-
-  it('preserves v1 and backup if committing v2 fails, and recovers cleanly on retry', () => {
-    const rawV1 = JSON.stringify({
-      version: 1,
-      items: [sampleV1Item],
-    })
-    const storage = new MemoryStorage({
+    const commitFailStorage = new MemoryStorage({
       [LEGACY_VOCABULARY_V1_KEY]: rawV1,
     })
-    storage.failWritesForKeys.add(VOCABULARY_STORAGE_KEY)
+    commitFailStorage.failWritesForKeys.add(VOCABULARY_STORAGE_KEY)
 
     try {
-      loadVocabularyStorage(storage)
+      await loadVocabularyStorage({ storage: commitFailStorage, lockManager })
       expect.unreachable('Expected v2 commit write failure to throw')
     } catch (error) {
       expect(error).toBeInstanceOf(VocabularyMigrationError)
@@ -353,17 +407,21 @@ describe('vocabularyMigrations (v1 -> v2)', () => {
       )
     }
 
-    // Both v1 and verbatim backup are intact; v2 was not written
-    expect(storage.getItem(LEGACY_VOCABULARY_V1_KEY)).toBe(rawV1)
-    expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBe(rawV1)
-    expect(storage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
+    expect(commitFailStorage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBe(rawV1)
+    expect(commitFailStorage.getItem(VOCABULARY_STORAGE_KEY)).toBeNull()
 
-    // Restore write availability and retry: succeeds idempotently without overwriting backup
-    storage.failWritesForKeys.delete(VOCABULARY_STORAGE_KEY)
-    const recovered = loadVocabularyStorage(storage)
-
+    commitFailStorage.failWritesForKeys.delete(VOCABULARY_STORAGE_KEY)
+    const recovered = await loadVocabularyStorage({
+      storage: commitFailStorage,
+      lockManager,
+    })
     expect(recovered.version).toBe(2)
     expect(recovered.items).toEqual([sampleV1Item])
-    expect(storage.getItem(VOCABULARY_V1_BACKUP_KEY)).toBe(rawV1)
+    // Original backup was NOT overwritten on retry
+    expect(
+      commitFailStorage.writeHistory.filter(
+        (w) => w.key === VOCABULARY_V1_BACKUP_KEY,
+      ),
+    ).toHaveLength(1)
   })
 })

@@ -1,11 +1,16 @@
 import {
   isCanonicalUtcTimestamp,
+  isCommittedNewReviewLogEntry,
+  isCommittedUndoneReviewLogEntry,
   isKnowledgeDimension,
-  isReviewLogEntry,
+  isNewReviewLogEntry,
+  isSafePositiveInteger,
   isSrsRating,
+  isStoredReviewLogEntry,
   isTrimmedId,
   orderReviewLogChain,
   ReviewChainConflictError,
+  validateCardReviewLogGroup,
   type KnowledgeDimension,
   type ReviewLogEntry,
   type SrsRating,
@@ -16,6 +21,14 @@ import {
   writeStorageValue,
   type KeyValueStorage,
 } from './storage'
+import {
+  assertActiveStorageLockToken,
+  bindInternalLockedCapability,
+  StorageLockUnavailableError,
+  withStorageLock,
+  type StorageLockOptions,
+  type StorageLockToken,
+} from './storageLock'
 
 export const REVIEW_LOG_STORAGE_KEY = 'project-language:review-logs'
 export const CURRENT_REVIEW_LOG_STORAGE_VERSION = 1
@@ -25,7 +38,11 @@ export interface ReviewLogStorageV1 {
   logs: ReviewLogEntry[]
 }
 
-export interface ReviewLogRepositoryOptions {
+export interface ReviewLogReadOptions {
+  storage?: KeyValueStorage
+}
+
+export interface ReviewLogRepositoryOptions extends StorageLockOptions {
   storage?: KeyValueStorage
 }
 
@@ -36,6 +53,44 @@ export interface ReviewLogQuery {
   rating?: SrsRating
   reviewedAfter?: string
   reviewedBefore?: string
+  includeUndone?: boolean
+}
+
+export interface MarkTailReviewLogUndoneInput {
+  vocabularyId: string
+  direction: KnowledgeDimension
+  targetReviewLogId: string
+  undoOperationId: string
+  undoneAt: Date | string
+}
+
+export interface MarkTailReviewLogUndoneOptions
+  extends ReviewLogRepositoryOptions {
+  targetReviewLogId: string
+  undoOperationId: string
+  undoneAt: Date | string
+}
+
+export interface MarkTailReviewLogUndoneResult {
+  undoneEntry: ReviewLogEntry
+  activeTailEntry: ReviewLogEntry | null
+}
+
+export type ReviewLogLockedCapability = {
+  readAllUnlocked(
+    lockToken: StorageLockToken,
+    storage?: KeyValueStorage,
+  ): ReviewLogEntry[]
+  appendUnlocked(
+    lockToken: StorageLockToken,
+    entries: ReviewLogEntry[],
+    storage?: KeyValueStorage,
+  ): ReviewLogEntry[]
+  markTailUndoneUnlocked(
+    lockToken: StorageLockToken,
+    input: MarkTailReviewLogUndoneInput,
+    storage?: KeyValueStorage,
+  ): MarkTailReviewLogUndoneResult
 }
 
 export class ReviewLogRepositoryError extends Error {
@@ -53,12 +108,140 @@ function cloneReviewLogEntry(entry: ReviewLogEntry): ReviewLogEntry {
   return structuredClone(entry)
 }
 
+function normalizeTimestampInput(
+  input: Date | string,
+  fieldLabel: string,
+): string {
+  let iso: string
+  if (input instanceof Date) {
+    const ms = input.getTime()
+    if (!Number.isFinite(ms)) {
+      throw new ReviewLogRepositoryError(`Invalid ${fieldLabel} Date value.`)
+    }
+    iso = input.toISOString()
+  } else if (typeof input === 'string') {
+    iso = input
+  } else {
+    throw new ReviewLogRepositoryError(
+      `Invalid ${fieldLabel}: expected a Date or canonical UTC ISO-8601 string.`,
+    )
+  }
+
+  if (!isCanonicalUtcTimestamp(iso) || Date.parse(iso) === 0) {
+    throw new ReviewLogRepositoryError(
+      `Invalid ${fieldLabel}: expected a non-epoch-zero canonical UTC ISO-8601 timestamp.`,
+    )
+  }
+
+  return iso
+}
+
+/**
+ * Returns the maximum present event sequence (`createdSequence` or `undoneSequence`)
+ * across all log entries of a single `(vocabularyId, direction)` card, or `0` when
+ * no sequence numbers are present yet.
+ */
+export function getMaxCardEventSequence(
+  cardLogs: readonly ReviewLogEntry[],
+): number {
+  let maxSequence = 0
+
+  for (const entry of cardLogs) {
+    if (entry.createdSequence !== undefined) {
+      if (!isSafePositiveInteger(entry.createdSequence)) {
+        throw new ReviewLogRepositoryError(
+          `Invalid createdSequence on review log entry "${entry.id}".`,
+        )
+      }
+      if (entry.createdSequence > maxSequence) {
+        maxSequence = entry.createdSequence
+      }
+    }
+
+    if (entry.undoneSequence !== undefined) {
+      if (!isSafePositiveInteger(entry.undoneSequence)) {
+        throw new ReviewLogRepositoryError(
+          `Invalid undoneSequence on review log entry "${entry.id}".`,
+        )
+      }
+      if (entry.undoneSequence > maxSequence) {
+        maxSequence = entry.undoneSequence
+      }
+    }
+  }
+
+  return maxSequence
+}
+
+/**
+ * Computes the starting sequence baseline for a card prior to allocating new event
+ * numbers via `Math.max(maxSequence, cardLogs.length * 2)`, reserving up to two
+ * historical event slots (create + undo) per existing card log entry.
+ */
+export function getCardSequenceBaseline(
+  cardLogs: readonly ReviewLogEntry[],
+): number {
+  const maxSequence = getMaxCardEventSequence(cardLogs)
+  const countBaseline = cardLogs.length * 2
+
+  if (!Number.isSafeInteger(countBaseline)) {
+    throw new ReviewLogRepositoryError(
+      'Card review log count exceeds safe sequence bounds.',
+    )
+  }
+
+  return Math.max(maxSequence, countBaseline)
+}
+
+/**
+ * Allocates the next monotonic per-card event sequence number, failing before
+ * any storage mutation if `currentMax + 1` would exceed `Number.MAX_SAFE_INTEGER`.
+ */
+export function allocateNextCardSequence(currentMax: number): number {
+  if (
+    typeof currentMax !== 'number' ||
+    !Number.isSafeInteger(currentMax) ||
+    currentMax < 0 ||
+    !Number.isSafeInteger(currentMax + 1)
+  ) {
+    throw new ReviewLogRepositoryError(
+      'Card event sequence limit exceeded Number.MAX_SAFE_INTEGER.',
+    )
+  }
+
+  return currentMax + 1
+}
+
 function validateAndIndexReviewChains(
   logs: readonly ReviewLogEntry[],
 ): Map<string, number> {
+  const globalIds = new Set<string>()
+  const globalUndoOperationIds = new Set<string>()
   const byCardKey = new Map<string, ReviewLogEntry[]>()
 
   for (const entry of logs) {
+    if (globalIds.has(entry.id)) {
+      throw new ReviewLogRepositoryError(
+        `Duplicate review log id "${entry.id}" in storage.`,
+      )
+    }
+    globalIds.add(entry.id)
+
+    if (entry.undoOperationId !== undefined) {
+      if (globalUndoOperationIds.has(entry.undoOperationId)) {
+        throw new ReviewLogRepositoryError(
+          `Duplicate undoOperationId "${entry.undoOperationId}" in storage.`,
+          {
+            cause: new ReviewChainConflictError(
+              `Duplicate undoOperationId "${entry.undoOperationId}" across review logs.`,
+              'duplicate-operation-id',
+            ),
+          },
+        )
+      }
+      globalUndoOperationIds.add(entry.undoOperationId)
+    }
+
     const key = `${entry.vocabularyId}::${entry.direction}`
     const group = byCardKey.get(key)
     if (group) {
@@ -72,12 +255,30 @@ function validateAndIndexReviewChains(
 
   try {
     for (const group of byCardKey.values()) {
-      const ordered = orderReviewLogChain(group)
-      ordered.forEach((entry, position) => {
+      const { activeOrdered, undoneById } = validateCardReviewLogGroup(group)
+      const byId = new Map<string, ReviewLogEntry>()
+      for (const entry of group) {
+        byId.set(entry.id, entry)
+      }
+
+      activeOrdered.forEach((entry, position) => {
         chainPositions.set(entry.id, position)
       })
+
+      for (const undone of undoneById.values()) {
+        let cursor = undone
+        let depth = 0
+        while (cursor.previousReviewLogId !== null) {
+          cursor = byId.get(cursor.previousReviewLogId)!
+          depth += 1
+        }
+        chainPositions.set(undone.id, activeOrdered.length + depth)
+      }
     }
   } catch (error) {
+    if (error instanceof ReviewLogRepositoryError) {
+      throw error
+    }
     if (error instanceof ReviewChainConflictError) {
       throw new ReviewLogRepositoryError(error.message, { cause: error })
     }
@@ -97,7 +298,7 @@ export function isReviewLogStorageV1(
   if (
     value.version !== CURRENT_REVIEW_LOG_STORAGE_VERSION ||
     !Array.isArray(value.logs) ||
-    !value.logs.every(isReviewLogEntry)
+    !value.logs.every(isStoredReviewLogEntry)
   ) {
     return false
   }
@@ -183,7 +384,7 @@ function readReviewLogStorage(storage?: KeyValueStorage): {
   for (let index = 0; index < logs.length; index += 1) {
     const candidate = logs[index]
 
-    if (!isReviewLogEntry(candidate)) {
+    if (!isStoredReviewLogEntry(candidate)) {
       const entryHint =
         isRecord(candidate) && typeof candidate.id === 'string'
           ? ` (id "${candidate.id}")`
@@ -208,10 +409,13 @@ function readReviewLogStorage(storage?: KeyValueStorage): {
   }
 }
 
-function writeReviewLogStorage(
+function writeReviewLogStorageUnlocked(
+  lockToken: StorageLockToken,
   payload: ReviewLogStorageV1,
   storage?: KeyValueStorage,
 ): void {
+  assertActiveStorageLockToken(lockToken)
+
   if (!isReviewLogStorageV1(payload)) {
     throw new ReviewLogRepositoryError(
       'Refusing to save invalid review history data.',
@@ -221,6 +425,9 @@ function writeReviewLogStorage(
   try {
     writeStorageValue(REVIEW_LOG_STORAGE_KEY, payload, storage)
   } catch (error) {
+    if (error instanceof StorageLockUnavailableError) {
+      throw error
+    }
     if (error instanceof StorageError) {
       throw new ReviewLogRepositoryError('Unable to save review history.', {
         cause: error,
@@ -275,19 +482,22 @@ function validateQuery(query: ReviewLogQuery): void {
       'Invalid review log date range: reviewedAfter must not be later than reviewedBefore.',
     )
   }
+
+  if (
+    query.includeUndone !== undefined &&
+    typeof query.includeUndone !== 'boolean'
+  ) {
+    throw new ReviewLogRepositoryError('Invalid includeUndone filter.')
+  }
 }
 
-export function appendReviewLog(
-  entry: ReviewLogEntry,
-  options?: ReviewLogRepositoryOptions,
-): ReviewLogEntry {
-  return appendReviewLogs([entry], options)[0]
-}
-
-export function appendReviewLogs(
+function appendReviewLogsUnlocked(
+  lockToken: StorageLockToken,
   entries: ReviewLogEntry[],
-  options?: ReviewLogRepositoryOptions,
+  storage?: KeyValueStorage,
 ): ReviewLogEntry[] {
+  assertActiveStorageLockToken(lockToken)
+
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new ReviewLogRepositoryError(
       'At least one review log entry is required.',
@@ -295,9 +505,9 @@ export function appendReviewLogs(
   }
 
   for (let index = 0; index < entries.length; index += 1) {
-    if (!isReviewLogEntry(entries[index])) {
+    if (!isNewReviewLogEntry(entries[index])) {
       throw new ReviewLogRepositoryError(
-        `Invalid review log entry at batch index ${index}.`,
+        `Invalid new review log entry at batch index ${index}: explicit (vocabularyId, direction) ownership, active status, and unassigned createdSequence are required.`,
       )
     }
   }
@@ -312,7 +522,7 @@ export function appendReviewLogs(
     batchIds.add(entry.id)
   }
 
-  const { storagePayload } = readReviewLogStorage(options?.storage)
+  const { storagePayload } = readReviewLogStorage(storage)
   const existingIds = new Set(storagePayload.logs.map((item) => item.id))
 
   for (const entry of entries) {
@@ -323,26 +533,300 @@ export function appendReviewLogs(
     }
   }
 
-  const clonedEntries = entries.map(cloneReviewLogEntry)
-  const combinedLogs = [...storagePayload.logs, ...clonedEntries]
+  const existingByCardKey = new Map<string, ReviewLogEntry[]>()
+  for (const existing of storagePayload.logs) {
+    const cardKey = `${existing.vocabularyId}::${existing.direction}`
+    const group = existingByCardKey.get(cardKey)
+    if (group) {
+      group.push(existing)
+    } else {
+      existingByCardKey.set(cardKey, [existing])
+    }
+  }
 
-  // Verify operation chain integrity across all cards before touching storage
+  const incomingByCardKey = new Map<string, ReviewLogEntry[]>()
+  const clonedIncoming = entries.map(cloneReviewLogEntry)
+  for (const entry of clonedIncoming) {
+    const cardKey = `${entry.vocabularyId}::${entry.direction}`
+    const group = incomingByCardKey.get(cardKey)
+    if (group) {
+      group.push(entry)
+    } else {
+      incomingByCardKey.set(cardKey, [entry])
+    }
+  }
+
+  const allocatedById = new Map<string, ReviewLogEntry>()
+
+  for (const [cardKey, incomingGroup] of incomingByCardKey.entries()) {
+    const existingCardLogs = existingByCardKey.get(cardKey) ?? []
+    const existingActiveLogs = existingCardLogs.filter(
+      (entry) => entry.undoneAt === undefined,
+    )
+    const incomingIds = new Set(incomingGroup.map((entry) => entry.id))
+
+    let orderedActive: ReviewLogEntry[]
+    try {
+      orderedActive = orderReviewLogChain([
+        ...existingActiveLogs,
+        ...incomingGroup,
+      ])
+    } catch (error) {
+      if (error instanceof ReviewChainConflictError) {
+        throw new ReviewLogRepositoryError(error.message, { cause: error })
+      }
+      throw error
+    }
+
+    let currentMax = getCardSequenceBaseline(existingCardLogs)
+
+    for (const activeEntry of orderedActive) {
+      if (!incomingIds.has(activeEntry.id)) {
+        continue
+      }
+
+      currentMax = allocateNextCardSequence(currentMax)
+      const committedEntry: ReviewLogEntry = {
+        ...cloneReviewLogEntry(activeEntry),
+        createdSequence: currentMax,
+      }
+
+      if (!isCommittedNewReviewLogEntry(committedEntry)) {
+        throw new ReviewLogRepositoryError(
+          `Allocated review log entry "${activeEntry.id}" failed committed validation.`,
+        )
+      }
+
+      allocatedById.set(committedEntry.id, committedEntry)
+    }
+  }
+
+  const allocatedEntries = clonedIncoming.map((entry) => {
+    const allocated = allocatedById.get(entry.id)
+    if (!allocated) {
+      throw new ReviewLogRepositoryError(
+        `Failed to allocate event sequence for review log entry "${entry.id}".`,
+      )
+    }
+    return allocated
+  })
+
+  const combinedLogs = [...storagePayload.logs, ...allocatedEntries]
+
+  // Verify operation chain and sequence integrity across all cards before touching storage
   validateAndIndexReviewChains(combinedLogs)
 
-  writeReviewLogStorage(
+  writeReviewLogStorageUnlocked(
+    lockToken,
     {
       version: CURRENT_REVIEW_LOG_STORAGE_VERSION,
       logs: combinedLogs,
     },
-    options?.storage,
+    storage,
   )
 
-  return clonedEntries
+  return allocatedEntries.map(cloneReviewLogEntry)
+}
+
+function markTailReviewLogUndoneUnlocked(
+  lockToken: StorageLockToken,
+  input: MarkTailReviewLogUndoneInput,
+  storage?: KeyValueStorage,
+): MarkTailReviewLogUndoneResult {
+  assertActiveStorageLockToken(lockToken)
+
+  if (!input || typeof input !== 'object') {
+    throw new ReviewLogRepositoryError('Invalid undo input.')
+  }
+
+  const {
+    vocabularyId,
+    direction,
+    targetReviewLogId,
+    undoOperationId,
+    undoneAt,
+  } = input
+
+  if (!isTrimmedId(vocabularyId)) {
+    throw new ReviewLogRepositoryError('Invalid vocabularyId.')
+  }
+
+  if (!isKnowledgeDimension(direction)) {
+    throw new ReviewLogRepositoryError('Invalid review log direction.')
+  }
+
+  if (!isTrimmedId(targetReviewLogId)) {
+    throw new ReviewLogRepositoryError('Invalid targetReviewLogId.')
+  }
+
+  if (!isTrimmedId(undoOperationId)) {
+    throw new ReviewLogRepositoryError('Invalid undoOperationId.')
+  }
+
+  const undoneAtIso = normalizeTimestampInput(undoneAt, 'undoneAt')
+  const { storagePayload } = readReviewLogStorage(storage)
+
+  const existingByUndoOp = storagePayload.logs.find(
+    (entry) => entry.undoOperationId === undoOperationId,
+  )
+  if (existingByUndoOp !== undefined) {
+    throw new ReviewLogRepositoryError(
+      `Duplicate undoOperationId "${undoOperationId}" in storage.`,
+      {
+        cause: new ReviewChainConflictError(
+          `Duplicate undoOperationId "${undoOperationId}" across review logs.`,
+          'duplicate-operation-id',
+        ),
+      },
+    )
+  }
+
+  const cardLogs = storagePayload.logs.filter(
+    (entry) =>
+      entry.vocabularyId === vocabularyId && entry.direction === direction,
+  )
+
+  let orderedActive: ReviewLogEntry[]
+  let undoneById: Map<string, ReviewLogEntry>
+  try {
+    const validatedGroup = validateCardReviewLogGroup(cardLogs)
+    orderedActive = validatedGroup.activeOrdered
+    undoneById = validatedGroup.undoneById
+  } catch (error) {
+    if (error instanceof ReviewChainConflictError) {
+      throw new ReviewLogRepositoryError(error.message, { cause: error })
+    }
+    throw error
+  }
+
+  if (undoneById.has(targetReviewLogId)) {
+    throw new ReviewLogRepositoryError(
+      `Cannot undo review "${targetReviewLogId}": entry is already undone.`,
+    )
+  }
+
+  if (orderedActive.length === 0) {
+    throw new ReviewLogRepositoryError(
+      `Cannot undo review "${targetReviewLogId}": no active review log entry exists for "${vocabularyId}" (${direction}).`,
+    )
+  }
+
+  const tailEntry = orderedActive[orderedActive.length - 1]
+  if (tailEntry.id !== targetReviewLogId) {
+    throw new ReviewLogRepositoryError(
+      `Cannot undo review "${targetReviewLogId}": active review tail is "${tailEntry.id}".`,
+    )
+  }
+
+  if (Date.parse(undoneAtIso) < Date.parse(tailEntry.reviewedAt)) {
+    throw new ReviewLogRepositoryError(
+      `Invalid undoneAt "${undoneAtIso}": must not be earlier than reviewedAt "${tailEntry.reviewedAt}".`,
+    )
+  }
+
+  const baseline = getCardSequenceBaseline(cardLogs)
+  const undoneSequence = allocateNextCardSequence(baseline)
+
+  const activeTailEntry =
+    orderedActive.length >= 2
+      ? cloneReviewLogEntry(orderedActive[orderedActive.length - 2])
+      : null
+
+  const undoneEntry: ReviewLogEntry = {
+    ...cloneReviewLogEntry(tailEntry),
+    undoneAt: undoneAtIso,
+    undoneSequence,
+    undoOperationId,
+  }
+
+  if (!isCommittedUndoneReviewLogEntry(undoneEntry)) {
+    throw new ReviewLogRepositoryError(
+      `Allocated undone review log entry "${tailEntry.id}" failed committed validation.`,
+    )
+  }
+
+  const updatedCardLogs = cardLogs.map((entry) =>
+    entry.id === tailEntry.id ? undoneEntry : entry,
+  )
+  try {
+    validateCardReviewLogGroup(updatedCardLogs)
+  } catch (error) {
+    if (error instanceof ReviewChainConflictError) {
+      throw new ReviewLogRepositoryError(error.message, { cause: error })
+    }
+    throw error
+  }
+
+  const updatedLogs = storagePayload.logs.map((entry) =>
+    entry.id === tailEntry.id ? undoneEntry : entry,
+  )
+
+  validateAndIndexReviewChains(updatedLogs)
+
+  writeReviewLogStorageUnlocked(
+    lockToken,
+    {
+      version: CURRENT_REVIEW_LOG_STORAGE_VERSION,
+      logs: updatedLogs,
+    },
+    storage,
+  )
+
+  return {
+    undoneEntry: cloneReviewLogEntry(undoneEntry),
+    activeTailEntry,
+  }
+}
+
+export async function appendReviewLog(
+  entry: ReviewLogEntry,
+  options?: ReviewLogRepositoryOptions,
+): Promise<ReviewLogEntry> {
+  return withStorageLock(
+    (lockToken) => appendReviewLogsUnlocked(lockToken, [entry], options?.storage)[0],
+    { lockManager: options?.lockManager },
+  )
+}
+
+export async function appendReviewLogs(
+  entries: ReviewLogEntry[],
+  options?: ReviewLogRepositoryOptions,
+): Promise<ReviewLogEntry[]> {
+  return withStorageLock(
+    (lockToken) => appendReviewLogsUnlocked(lockToken, entries, options?.storage),
+    { lockManager: options?.lockManager },
+  )
+}
+
+export async function markTailReviewLogUndone(
+  vocabularyId: string,
+  direction: KnowledgeDimension,
+  options: MarkTailReviewLogUndoneOptions,
+): Promise<MarkTailReviewLogUndoneResult> {
+  if (!options || typeof options !== 'object') {
+    throw new ReviewLogRepositoryError('Invalid undo options.')
+  }
+
+  return withStorageLock(
+    (lockToken) =>
+      markTailReviewLogUndoneUnlocked(
+        lockToken,
+        {
+          vocabularyId,
+          direction,
+          targetReviewLogId: options.targetReviewLogId,
+          undoOperationId: options.undoOperationId,
+          undoneAt: options.undoneAt,
+        },
+        options.storage,
+      ),
+    { lockManager: options.lockManager },
+  )
 }
 
 export function getReviewLogById(
   id: string,
-  options?: ReviewLogRepositoryOptions,
+  options?: ReviewLogReadOptions,
 ): ReviewLogEntry | null {
   if (!isTrimmedId(id)) {
     throw new ReviewLogRepositoryError('Invalid review log id.')
@@ -354,12 +838,13 @@ export function getReviewLogById(
 
 export function getReviewLogs(
   query?: ReviewLogQuery,
-  options?: ReviewLogRepositoryOptions,
+  options?: ReviewLogReadOptions,
 ): ReviewLogEntry[] {
   if (query) {
     validateQuery(query)
   }
 
+  const includeUndone = query?.includeUndone ?? false
   const { storagePayload, chainPositions } = readReviewLogStorage(
     options?.storage,
   )
@@ -390,6 +875,9 @@ export function getReviewLogs(
       }
     })
     .filter(({ entry }) => {
+      if (!includeUndone && entry.undoneAt !== undefined) {
+        return false
+      }
       if (
         query?.vocabularyId !== undefined &&
         entry.vocabularyId !== query.vocabularyId
@@ -433,3 +921,18 @@ export function getReviewLogs(
     })
     .map(({ entry }) => entry)
 }
+
+bindInternalLockedCapability<typeof appendReviewLogs, ReviewLogLockedCapability>(
+  appendReviewLogs,
+  {
+    readAllUnlocked(
+      lockToken: StorageLockToken,
+      storage?: KeyValueStorage,
+    ): ReviewLogEntry[] {
+      assertActiveStorageLockToken(lockToken)
+      return readReviewLogStorage(storage).storagePayload.logs
+    },
+    appendUnlocked: appendReviewLogsUnlocked,
+    markTailUndoneUnlocked: markTailReviewLogUndoneUnlocked,
+  },
+)

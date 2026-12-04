@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { CreateVocabularyItemInput, VocabularyItem } from '../../domain/vocabulary'
 import { VocabularyForm } from './VocabularyForm'
 import { VocabularyList } from './VocabularyList'
@@ -20,6 +20,7 @@ export function VocabularyPage({
   const [addMode, setAddMode] = useState<'single' | 'bulk'>('single')
   const [pageError, setPageError] = useState<string | null>(null)
   const [successMessage, setSuccessMessage] = useState<string | null>(null)
+  const inFlightMutationRef = useRef(false)
   const library = useVocabularyLibrary(searchQuery)
 
   function changeMode(nextMode: 'library' | 'add') {
@@ -33,22 +34,30 @@ export function VocabularyPage({
     onModeChange?.(nextMode)
   }
 
-  function handleSubmit(input: CreateVocabularyItemInput) {
+  async function handleSubmit(input: CreateVocabularyItemInput) {
+    if (inFlightMutationRef.current || library.isMutating) {
+      return
+    }
+
+    if (!editingItem) {
+      const duplicate = library.items.some(
+        (item) =>
+          item.languageCode === input.languageCode &&
+          item.term.trim().toLocaleLowerCase() ===
+            input.term.trim().toLocaleLowerCase(),
+      )
+      if (duplicate) {
+        setPageError('This word is already in your library.')
+        return
+      }
+    }
+
+    inFlightMutationRef.current = true
     try {
       if (editingItem) {
-        library.updateItem(editingItem.id, input)
+        await library.updateItem(editingItem.id, input)
       } else {
-        const duplicate = library.items.some(
-          (item) =>
-            item.languageCode === input.languageCode &&
-            item.term.trim().toLocaleLowerCase() ===
-              input.term.trim().toLocaleLowerCase(),
-        )
-        if (duplicate) {
-          setPageError('This word is already in your library.')
-          return
-        }
-        library.addItem(input)
+        await library.addItem(input)
       }
       setPageError(null)
       setSuccessMessage(
@@ -61,23 +70,33 @@ export function VocabularyPage({
           ? submitError.message
           : 'Unable to save this entry.',
       )
+    } finally {
+      inFlightMutationRef.current = false
     }
   }
 
   function handleEdit(item: VocabularyItem) {
+    if (inFlightMutationRef.current || library.isMutating) {
+      return
+    }
     setPageError(null)
     setSuccessMessage(null)
     setEditingItem(item)
     setMode('add')
   }
 
-  function handleDelete(item: VocabularyItem) {
+  async function handleDelete(item: VocabularyItem) {
+    if (inFlightMutationRef.current || library.isMutating) {
+      return
+    }
+
     if (!window.confirm(`Delete "${item.term}" from your library?`)) {
       return
     }
 
+    inFlightMutationRef.current = true
     try {
-      library.removeItem(item.id)
+      await library.removeItem(item.id)
       setPageError(null)
       setSuccessMessage(null)
     } catch (deleteError) {
@@ -86,6 +105,8 @@ export function VocabularyPage({
           ? deleteError.message
           : 'Unable to delete this entry.',
       )
+    } finally {
+      inFlightMutationRef.current = false
     }
   }
 
@@ -98,6 +119,7 @@ export function VocabularyPage({
               className={addMode === 'single' ? 'is-active' : ''}
               type="button"
               role="tab"
+              disabled={library.isMutating}
               aria-selected={addMode === 'single'}
               onClick={() => setAddMode('single')}
             >
@@ -107,6 +129,7 @@ export function VocabularyPage({
               className={addMode === 'bulk' ? 'is-active' : ''}
               type="button"
               role="tab"
+              disabled={library.isMutating}
               aria-selected={addMode === 'bulk'}
               onClick={() => setAddMode('bulk')}
             >
@@ -120,6 +143,7 @@ export function VocabularyPage({
           <VocabularyForm
             key={editingItem?.id ?? 'new-entry'}
             item={editingItem}
+            isSubmitting={library.isMutating}
             onSubmit={handleSubmit}
             onCancel={() => changeMode('library')}
           />
@@ -144,6 +168,7 @@ export function VocabularyPage({
         <button
           className="button button-primary"
           type="button"
+          disabled={library.isMutating}
           onClick={() => changeMode('add')}
         >
           <span aria-hidden="true">+</span> Add word
@@ -219,6 +244,7 @@ export function VocabularyPage({
         library.filteredItems.length > 0 && (
           <VocabularyList
             items={library.filteredItems}
+            disabled={library.isMutating}
             onEdit={handleEdit}
             onDelete={handleDelete}
           />

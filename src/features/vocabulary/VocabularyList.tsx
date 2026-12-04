@@ -3,12 +3,14 @@ import { formatTranslations } from './vocabularyUtils'
 
 interface VocabularyListProps {
   items: VocabularyItem[]
+  disabled?: boolean
   onEdit: (item: VocabularyItem) => void
   onDelete: (item: VocabularyItem) => void
 }
 
 export function VocabularyList({
   items,
+  disabled = false,
   onEdit,
   onDelete,
 }: VocabularyListProps) {
@@ -30,10 +32,18 @@ export function VocabularyList({
             {item.note && <p className="vocabulary-note">{item.note}</p>}
           </div>
           <div className="vocabulary-card-actions">
-            <button type="button" onClick={() => onEdit(item)}>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onEdit(item)}
+            >
               Edit
             </button>
-            <button type="button" onClick={() => onDelete(item)}>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onDelete(item)}
+            >
               Delete
             </button>
           </div>

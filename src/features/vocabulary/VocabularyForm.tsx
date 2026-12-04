@@ -17,7 +17,8 @@ import {
 
 interface VocabularyFormProps {
   item?: VocabularyItem
-  onSubmit: (input: CreateVocabularyItemInput) => void
+  isSubmitting?: boolean
+  onSubmit: (input: CreateVocabularyItemInput) => void | Promise<void>
   onCancel: () => void
 }
 
@@ -75,6 +76,7 @@ function getInitialForm(item?: VocabularyItem): VocabularyEditorValue {
 
 export function VocabularyForm({
   item,
+  isSubmitting = false,
   onSubmit,
   onCancel,
 }: VocabularyFormProps) {
@@ -113,12 +115,15 @@ export function VocabularyForm({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (isSubmitting || isGenerating) {
+      return
+    }
     const input = editorValueToVocabularyInput(form)
     if (!input.term.trim() || !input.translations.length) {
       setValidationError('Add a word and at least one translation.')
       return
     }
-    onSubmit(input)
+    void onSubmit(input)
   }
 
   return (
@@ -139,7 +144,7 @@ export function VocabularyForm({
         <button
           className="button button-primary"
           type="button"
-          disabled={isGenerating}
+          disabled={isGenerating || isSubmitting}
           onClick={handleGenerate}
         >
           {isGenerating ? 'Generating...' : 'Generate with AI'}
@@ -149,7 +154,11 @@ export function VocabularyForm({
       {aiError && (
         <div className="form-error-panel" role="alert">
           <span>{aiError}</span>
-          <button type="button" onClick={handleGenerate} disabled={isGenerating}>
+          <button
+            type="button"
+            onClick={handleGenerate}
+            disabled={isGenerating || isSubmitting}
+          >
             Try again
           </button>
         </div>
@@ -168,11 +177,24 @@ export function VocabularyForm({
       )}
 
       <div className="form-actions">
-        <button className="button button-secondary" type="button" onClick={onCancel}>
+        <button
+          className="button button-secondary"
+          type="button"
+          disabled={isSubmitting}
+          onClick={onCancel}
+        >
           Cancel
         </button>
-        <button className="button button-primary" type="submit">
-          {item ? 'Save changes' : 'Save to Library'}
+        <button
+          className="button button-primary"
+          type="submit"
+          disabled={isSubmitting || isGenerating}
+        >
+          {isSubmitting
+            ? 'Saving...'
+            : item
+              ? 'Save changes'
+              : 'Save to Library'}
         </button>
       </div>
     </form>

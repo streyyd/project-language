@@ -40,6 +40,11 @@ export const FSRS7_MEMORY_BOUNDS = {
 /**
  * Persisted state of a `ts-fsrs@6.0.1` FSRS-7 card for one learning direction.
  *
+ * `vocabularyId` and `direction` form an optional atomic ownership pair:
+ * - Both must be present on newly created word-bound cards and after reviewing legacy cards.
+ * - Both may be omitted simultaneously only on legacy pre-binding cards or standalone scheduler cards.
+ * - Partial ownership (one present without the other) is always invalid.
+ *
  * `elapsedDays` is intentionally omitted here because native `ts-fsrs@6.0.1` cards
  * do not store `elapsedDays` (`prepareParsedReview` computes elapsed days dynamically
  * from `lastReviewAt` / `dueAt` and `now`). `elapsedDays` is recorded on each
@@ -48,6 +53,8 @@ export const FSRS7_MEMORY_BOUNDS = {
 export interface FsrsPersistedState {
   algorithm: SrsAlgorithm
   cardId: string
+  vocabularyId?: string
+  direction?: KnowledgeDimension
   state: SrsCardState
   scheduleStatus: SrsScheduleStatus
   dueAt: string
@@ -59,6 +66,12 @@ export interface FsrsPersistedState {
   learningStep: number
   reps: number
   lapses: number
+}
+
+export interface SrsCardOwner {
+  vocabularyId: string
+  direction: KnowledgeDimension
+  cardId?: string
 }
 
 export interface KnowledgeState {
@@ -90,10 +103,32 @@ export interface ReviewLogEntry {
   elapsedDays: number
   previousKnowledgeState: KnowledgeState | null
   nextKnowledgeState: KnowledgeState
+  /**
+   * Monotonic per-card event sequence assigned when this review is appended to WAL.
+   * Optional on historical pre-sequence records.
+   */
+  createdSequence?: number
+  /**
+   * Present only when this review operation has been soft-undone in the WAL.
+   * Preserves auditability and chain predecessors while excluding the entry
+   * from active scheduling history.
+   */
+  undoneAt?: string
+  /**
+   * Monotonic per-card event sequence assigned when this review is soft-undone in WAL.
+   * Optional only on historical undone records without `undoOperationId`.
+   */
+  undoneSequence?: number
+  /**
+   * Optional idempotency identifier of the Undo request that soft-undid this entry.
+   * Valid only when `undoneAt` and `undoneSequence` are both present.
+   */
+  undoOperationId?: string
 }
 
 export type ReviewChainConflictReason =
   | 'mixed-card-scope'
+  | 'card-ownership-mismatch'
   | 'duplicate-operation-id'
   | 'divergent-branch'
   | 'missing-predecessor'
@@ -101,6 +136,7 @@ export type ReviewChainConflictReason =
   | 'unknown-card-review-id'
   | 'initial-state-mismatch'
   | 'snapshot-continuity-mismatch'
+  | 'invalid-event-sequence'
 
 export class ReviewChainConflictError extends Error {
   readonly reason: ReviewChainConflictReason
@@ -122,10 +158,25 @@ export interface ReconcileKnowledgeResult {
   appliedLogIds: string[]
 }
 
-export interface UndoKnowledgeResult {
-  undoneLogId: string
-  restoredKnowledgeState: KnowledgeState | null
-}
+export type UndoKnowledgeResult =
+  | {
+      readonly status: 'ready'
+      readonly undoneLogId: string
+      readonly restoredKnowledgeState: KnowledgeState | null
+    }
+  | {
+      readonly status: 'nothing-to-undo'
+    }
+  | {
+      readonly status: 'undo-target-conflict'
+      readonly targetReviewLogId: string
+      readonly activeTailLogId: string | null
+    }
+  | {
+      readonly status: 'chain-conflict'
+      readonly reason: ReviewChainConflictReason
+      readonly message: string
+    }
 
 const CANONICAL_UTC_ISO_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
@@ -147,6 +198,12 @@ function isNonNegativeNumber(value: unknown): value is number {
 export function isSafeNonNegativeInteger(value: unknown): value is number {
   return (
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+  )
+}
+
+export function isSafePositiveInteger(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
   )
 }
 
@@ -206,6 +263,19 @@ export function isFsrsPersistedState(
   value: unknown,
 ): value is FsrsPersistedState {
   if (!isRecord(value)) {
+    return false
+  }
+
+  const hasVocabularyId = value.vocabularyId !== undefined
+  const hasDirection = value.direction !== undefined
+  if (hasVocabularyId !== hasDirection) {
+    return false
+  }
+
+  if (
+    hasVocabularyId &&
+    (!isTrimmedId(value.vocabularyId) || !isKnowledgeDimension(value.direction))
+  ) {
     return false
   }
 
@@ -290,10 +360,7 @@ export function isKnowledgeState(value: unknown): value is KnowledgeState {
 
   if (value.fsrs.state === 'new') {
     return (
-      (value.lastReviewLogId === undefined ||
-        isTrimmedId(value.lastReviewLogId)) &&
-      (value.lastReviewedAt === undefined ||
-        isCanonicalUtcTimestamp(value.lastReviewedAt))
+      value.lastReviewLogId === undefined && value.lastReviewedAt === undefined
     )
   }
 
@@ -304,7 +371,71 @@ export function isKnowledgeState(value: unknown): value is KnowledgeState {
   )
 }
 
-export function isReviewLogEntry(value: unknown): value is ReviewLogEntry {
+/**
+ * Validates per-entry event sequence and undo metadata invariants.
+ */
+function hasValidEntrySequenceMetadata(value: Record<string, unknown>): boolean {
+  if (
+    value.createdSequence !== undefined &&
+    !isSafePositiveInteger(value.createdSequence)
+  ) {
+    return false
+  }
+
+  if (value.undoneAt === undefined) {
+    return (
+      value.undoneSequence === undefined && value.undoOperationId === undefined
+    )
+  }
+
+  if (!isCanonicalUtcTimestamp(value.undoneAt)) {
+    return false
+  }
+
+  if (
+    isCanonicalUtcTimestamp(value.reviewedAt) &&
+    Date.parse(value.undoneAt) < Date.parse(value.reviewedAt)
+  ) {
+    return false
+  }
+
+  if (
+    value.undoneSequence !== undefined &&
+    !isSafePositiveInteger(value.undoneSequence)
+  ) {
+    return false
+  }
+
+  if (value.undoOperationId !== undefined) {
+    if (
+      !isTrimmedId(value.undoOperationId) ||
+      !isSafePositiveInteger(value.undoneSequence)
+    ) {
+      return false
+    }
+  }
+
+  if (
+    value.createdSequence !== undefined &&
+    value.undoneSequence !== undefined &&
+    value.undoneSequence <= value.createdSequence
+  ) {
+    return false
+  }
+
+  return true
+}
+
+/**
+ * Validates a persisted `ReviewLogEntry` when reading from storage.
+ * Preserves backward compatibility with historical unbound FSRS snapshots,
+ * historical entries without `createdSequence`, and historical soft-undone entries
+ * without `undoneSequence` (when `undoOperationId` is also absent), while strictly
+ * enforcing sequence and ownership invariants whenever present.
+ */
+export function isStoredReviewLogEntry(
+  value: unknown,
+): value is ReviewLogEntry {
   if (!isRecord(value)) {
     return false
   }
@@ -325,7 +456,8 @@ export function isReviewLogEntry(value: unknown): value is ReviewLogEntry {
       value.previousKnowledgeState === null ||
       isKnowledgeState(value.previousKnowledgeState)
     ) ||
-    !isKnowledgeState(value.nextKnowledgeState)
+    !isKnowledgeState(value.nextKnowledgeState) ||
+    !hasValidEntrySequenceMetadata(value)
   ) {
     return false
   }
@@ -340,6 +472,14 @@ export function isReviewLogEntry(value: unknown): value is ReviewLogEntry {
     next.lastReviewLogId !== value.id ||
     next.lastReviewedAt !== value.reviewedAt ||
     nextFsrs.lastReviewedAt !== value.reviewedAt
+  ) {
+    return false
+  }
+
+  if (
+    nextFsrs.vocabularyId !== undefined &&
+    (nextFsrs.vocabularyId !== value.vocabularyId ||
+      nextFsrs.direction !== value.direction)
   ) {
     return false
   }
@@ -375,6 +515,17 @@ export function isReviewLogEntry(value: unknown): value is ReviewLogEntry {
     )
   }
 
+  if (prev.fsrs.vocabularyId !== undefined) {
+    if (
+      prev.fsrs.vocabularyId !== value.vocabularyId ||
+      prev.fsrs.direction !== value.direction ||
+      nextFsrs.vocabularyId !== value.vocabularyId ||
+      nextFsrs.direction !== value.direction
+    ) {
+      return false
+    }
+  }
+
   const isLapse = value.rating === 'again' && prev.fsrs.state === 'review'
   const expectedLapses = prev.fsrs.lapses + (isLapse ? 1 : 0)
 
@@ -383,6 +534,85 @@ export function isReviewLogEntry(value: unknown): value is ReviewLogEntry {
     nextFsrs.reps === prev.fsrs.reps + 1 &&
     nextFsrs.lapses === expectedLapses
   )
+}
+
+/**
+ * Pre-WAL validator for newly generated `ReviewLogEntry` candidates prior to
+ * sequence assignment: requires explicit `(vocabularyId, direction)` binding on
+ * `nextKnowledgeState.fsrs` and forbids pre-populated `createdSequence`, `undoneAt`,
+ * `undoneSequence`, or `undoOperationId`.
+ */
+export function isNewReviewLogEntry(value: unknown): value is ReviewLogEntry {
+  if (!isStoredReviewLogEntry(value)) {
+    return false
+  }
+
+  if (
+    value.createdSequence !== undefined ||
+    value.undoneAt !== undefined ||
+    value.undoneSequence !== undefined ||
+    value.undoOperationId !== undefined
+  ) {
+    return false
+  }
+
+  const nextFsrs = value.nextKnowledgeState.fsrs
+  return (
+    nextFsrs !== undefined &&
+    nextFsrs.vocabularyId === value.vocabularyId &&
+    nextFsrs.direction === value.direction
+  )
+}
+
+/**
+ * Post-allocation validator for a newly committed `ReviewLogEntry` inside WAL:
+ * enforces all new-entry invariants plus a mandatory valid `createdSequence`.
+ */
+export function isCommittedNewReviewLogEntry(
+  value: unknown,
+): value is ReviewLogEntry {
+  if (!isStoredReviewLogEntry(value)) {
+    return false
+  }
+
+  if (
+    !isSafePositiveInteger(value.createdSequence) ||
+    value.undoneAt !== undefined ||
+    value.undoneSequence !== undefined ||
+    value.undoOperationId !== undefined
+  ) {
+    return false
+  }
+
+  const nextFsrs = value.nextKnowledgeState.fsrs
+  return (
+    nextFsrs !== undefined &&
+    nextFsrs.vocabularyId === value.vocabularyId &&
+    nextFsrs.direction === value.direction
+  )
+}
+
+/**
+ * Post-allocation validator for a newly soft-undone `ReviewLogEntry` inside WAL:
+ * requires canonical `undoneAt` (`>= reviewedAt`), a valid `undoneSequence`, and a
+ * non-empty trimmed `undoOperationId`, even when legacy `createdSequence` is absent.
+ */
+export function isCommittedUndoneReviewLogEntry(
+  value: unknown,
+): value is ReviewLogEntry {
+  if (!isStoredReviewLogEntry(value)) {
+    return false
+  }
+
+  return (
+    isCanonicalUtcTimestamp(value.undoneAt) &&
+    isSafePositiveInteger(value.undoneSequence) &&
+    isTrimmedId(value.undoOperationId)
+  )
+}
+
+export function isReviewLogEntry(value: unknown): value is ReviewLogEntry {
+  return isStoredReviewLogEntry(value)
 }
 
 function areFsrsStatesEqual(
@@ -396,6 +626,8 @@ function areFsrsStatesEqual(
   return (
     left.algorithm === right.algorithm &&
     left.cardId === right.cardId &&
+    left.vocabularyId === right.vocabularyId &&
+    left.direction === right.direction &&
     left.state === right.state &&
     left.scheduleStatus === right.scheduleStatus &&
     left.dueAt === right.dueAt &&
@@ -430,11 +662,338 @@ export function areKnowledgeStatesEqual(
   )
 }
 
+function assertSnapshotMatchesEntryOwner(entry: ReviewLogEntry): void {
+  const prevFsrs = entry.previousKnowledgeState?.fsrs
+  const nextFsrs = entry.nextKnowledgeState.fsrs
+
+  if (
+    prevFsrs &&
+    (prevFsrs.vocabularyId !== undefined) !== (prevFsrs.direction !== undefined)
+  ) {
+    throw new ReviewChainConflictError(
+      `Review operation "${entry.id}" contains partial ownership metadata in previousKnowledgeState.`,
+      'card-ownership-mismatch',
+    )
+  }
+
+  if (
+    nextFsrs &&
+    (nextFsrs.vocabularyId !== undefined) !== (nextFsrs.direction !== undefined)
+  ) {
+    throw new ReviewChainConflictError(
+      `Review operation "${entry.id}" contains partial ownership metadata in nextKnowledgeState.`,
+      'card-ownership-mismatch',
+    )
+  }
+
+  if (
+    nextFsrs?.vocabularyId !== undefined &&
+    (nextFsrs.vocabularyId !== entry.vocabularyId ||
+      nextFsrs.direction !== entry.direction)
+  ) {
+    throw new ReviewChainConflictError(
+      `Review operation "${entry.id}" snapshot belongs to "${nextFsrs.vocabularyId}" (${nextFsrs.direction}), expected "${entry.vocabularyId}" (${entry.direction}).`,
+      'card-ownership-mismatch',
+    )
+  }
+
+  if (prevFsrs?.vocabularyId !== undefined) {
+    if (
+      prevFsrs.vocabularyId !== entry.vocabularyId ||
+      prevFsrs.direction !== entry.direction ||
+      nextFsrs?.vocabularyId !== entry.vocabularyId ||
+      nextFsrs?.direction !== entry.direction
+    ) {
+      throw new ReviewChainConflictError(
+        `Review operation "${entry.id}" previous snapshot ownership does not match "${entry.vocabularyId}" (${entry.direction}).`,
+        'card-ownership-mismatch',
+      )
+    }
+  }
+}
+
+function assertStateMatchesOwnerContext(
+  currentState: KnowledgeState | undefined,
+  entries: readonly ReviewLogEntry[],
+  expectedOwner?: SrsCardOwner,
+): void {
+  if (expectedOwner !== undefined) {
+    if (
+      !isRecord(expectedOwner) ||
+      !isTrimmedId(expectedOwner.vocabularyId) ||
+      !isKnowledgeDimension(expectedOwner.direction) ||
+      (expectedOwner.cardId !== undefined && !isTrimmedId(expectedOwner.cardId))
+    ) {
+      throw new ReviewChainConflictError(
+        'Invalid expectedOwner supplied for card ownership verification.',
+        'card-ownership-mismatch',
+      )
+    }
+
+    if (
+      entries.length > 0 &&
+      (entries[0].vocabularyId !== expectedOwner.vocabularyId ||
+        entries[0].direction !== expectedOwner.direction)
+    ) {
+      throw new ReviewChainConflictError(
+        `Review chain belongs to "${entries[0].vocabularyId}" (${entries[0].direction}), expected "${expectedOwner.vocabularyId}" (${expectedOwner.direction}).`,
+        'card-ownership-mismatch',
+      )
+    }
+  }
+
+  const unboundEntries = entries.filter(
+    (entry) => entry.nextKnowledgeState.fsrs?.vocabularyId === undefined,
+  )
+  if (unboundEntries.length > 0) {
+    if (expectedOwner === undefined || expectedOwner.cardId === undefined) {
+      throw new ReviewChainConflictError(
+        'Unbound legacy review history requires expectedOwner ({ vocabularyId, direction, cardId }) for ownership verification.',
+        'card-ownership-mismatch',
+      )
+    }
+
+    for (const entry of unboundEntries) {
+      const entryCardId = entry.nextKnowledgeState.fsrs?.cardId
+      if (entryCardId !== expectedOwner.cardId) {
+        throw new ReviewChainConflictError(
+          `Unbound legacy review "${entry.id}" has cardId "${String(entryCardId)}", expected "${expectedOwner.cardId}".`,
+          'card-ownership-mismatch',
+        )
+      }
+    }
+  }
+
+  const fsrs = currentState?.fsrs
+  if (fsrs === undefined) {
+    return
+  }
+
+  if ((fsrs.vocabularyId !== undefined) !== (fsrs.direction !== undefined)) {
+    throw new ReviewChainConflictError(
+      'Current card state has partial ownership metadata.',
+      'card-ownership-mismatch',
+    )
+  }
+
+  if (fsrs.vocabularyId !== undefined) {
+    if (
+      entries.length > 0 &&
+      (fsrs.vocabularyId !== entries[0].vocabularyId ||
+        fsrs.direction !== entries[0].direction)
+    ) {
+      throw new ReviewChainConflictError(
+        `Current card belongs to "${fsrs.vocabularyId}" (${fsrs.direction}), but review history belongs to "${entries[0].vocabularyId}" (${entries[0].direction}).`,
+        'card-ownership-mismatch',
+      )
+    }
+
+    if (
+      expectedOwner !== undefined &&
+      (fsrs.vocabularyId !== expectedOwner.vocabularyId ||
+        fsrs.direction !== expectedOwner.direction)
+    ) {
+      throw new ReviewChainConflictError(
+        `Current card belongs to "${fsrs.vocabularyId}" (${fsrs.direction}), expected "${expectedOwner.vocabularyId}" (${expectedOwner.direction}).`,
+        'card-ownership-mismatch',
+      )
+    }
+  } else {
+    if (
+      expectedOwner === undefined ||
+      expectedOwner.cardId === undefined ||
+      fsrs.cardId !== expectedOwner.cardId
+    ) {
+      throw new ReviewChainConflictError(
+        'Unbound legacy card requires matching expectedOwner ({ vocabularyId, direction, cardId }) for ownership verification.',
+        'card-ownership-mismatch',
+      )
+    }
+  }
+
+  if (
+    expectedOwner?.cardId !== undefined &&
+    fsrs.cardId !== expectedOwner.cardId
+  ) {
+    throw new ReviewChainConflictError(
+      `Current cardId "${fsrs.cardId}" does not match expectedOwner.cardId "${expectedOwner.cardId}".`,
+      'card-ownership-mismatch',
+    )
+  }
+}
+
+function assertEntrySequenceInvariants(
+  entry: ReviewLogEntry,
+  seenSequences: Set<number>,
+  seenUndoOperationIds?: Set<string>,
+): void {
+  if (!hasValidEntrySequenceMetadata(entry as unknown as Record<string, unknown>)) {
+    throw new ReviewChainConflictError(
+      `Review operation "${entry.id}" has invalid event sequence or undo metadata.`,
+      'invalid-event-sequence',
+    )
+  }
+
+  if (entry.createdSequence !== undefined) {
+    if (seenSequences.has(entry.createdSequence)) {
+      throw new ReviewChainConflictError(
+        `Duplicate card event sequence ${entry.createdSequence} on review "${entry.id}".`,
+        'invalid-event-sequence',
+      )
+    }
+    seenSequences.add(entry.createdSequence)
+  }
+
+  if (entry.undoneSequence !== undefined) {
+    if (seenSequences.has(entry.undoneSequence)) {
+      throw new ReviewChainConflictError(
+        `Duplicate card event sequence ${entry.undoneSequence} on review "${entry.id}".`,
+        'invalid-event-sequence',
+      )
+    }
+    seenSequences.add(entry.undoneSequence)
+  }
+
+  if (entry.undoOperationId !== undefined && seenUndoOperationIds !== undefined) {
+    if (seenUndoOperationIds.has(entry.undoOperationId)) {
+      throw new ReviewChainConflictError(
+        `Duplicate undoOperationId "${entry.undoOperationId}" in chain.`,
+        'duplicate-operation-id',
+      )
+    }
+    seenUndoOperationIds.add(entry.undoOperationId)
+  }
+}
+
+function assertParentChildSequenceOrder(
+  parent: ReviewLogEntry,
+  child: ReviewLogEntry,
+): void {
+  if (
+    parent.createdSequence !== undefined &&
+    child.createdSequence !== undefined &&
+    child.createdSequence <= parent.createdSequence
+  ) {
+    throw new ReviewChainConflictError(
+      `Child review "${child.id}" createdSequence (${child.createdSequence}) must exceed parent "${parent.id}" createdSequence (${parent.createdSequence}).`,
+      'invalid-event-sequence',
+    )
+  }
+
+  if (
+    parent.undoneAt !== undefined &&
+    child.undoneAt !== undefined &&
+    parent.undoneSequence !== undefined &&
+    child.undoneSequence !== undefined &&
+    parent.undoneSequence <= child.undoneSequence
+  ) {
+    throw new ReviewChainConflictError(
+      `Undone parent review "${parent.id}" undoneSequence (${parent.undoneSequence}) must exceed undone child "${child.id}" undoneSequence (${child.undoneSequence}).`,
+      'invalid-event-sequence',
+    )
+  }
+}
+
+/**
+ * Validates all active and soft-undone `ReviewLogEntry` records belonging to one
+ * `(vocabularyId, direction)` card, enforcing chain continuity, cycle freedom,
+ * unique per-card event sequences, and causal `parent -> child` sequence ordering.
+ */
+export function validateCardReviewLogGroup(
+  cardLogs: readonly ReviewLogEntry[],
+): {
+  activeOrdered: ReviewLogEntry[]
+  undoneById: Map<string, ReviewLogEntry>
+} {
+  if (cardLogs.length === 0) {
+    return { activeOrdered: [], undoneById: new Map() }
+  }
+
+  const { vocabularyId, direction } = cardLogs[0]
+  const allById = new Map<string, ReviewLogEntry>()
+  const seenSequences = new Set<number>()
+  const seenUndoOperationIds = new Set<string>()
+  const activeEntries: ReviewLogEntry[] = []
+  const undoneById = new Map<string, ReviewLogEntry>()
+
+  for (const entry of cardLogs) {
+    if (entry.vocabularyId !== vocabularyId || entry.direction !== direction) {
+      throw new ReviewChainConflictError(
+        'Review log chain contains entries from different cards or directions.',
+        'mixed-card-scope',
+      )
+    }
+
+    assertSnapshotMatchesEntryOwner(entry)
+
+    if (allById.has(entry.id)) {
+      throw new ReviewChainConflictError(
+        `Duplicate review operation id "${entry.id}" in chain.`,
+        'duplicate-operation-id',
+      )
+    }
+
+    assertEntrySequenceInvariants(entry, seenSequences, seenUndoOperationIds)
+    allById.set(entry.id, entry)
+
+    if (entry.undoneAt === undefined) {
+      activeEntries.push(entry)
+    } else {
+      undoneById.set(entry.id, entry)
+    }
+  }
+
+  const activeOrdered = orderReviewLogChain(activeEntries)
+
+  // Validate every soft-undone entry has an intact, cycle-free predecessor path,
+  // matching snapshot continuity, and valid parent -> child sequence ordering.
+  for (const undone of undoneById.values()) {
+    const visited = new Set<string>([undone.id])
+    let cursor: ReviewLogEntry = undone
+
+    while (cursor.previousReviewLogId !== null) {
+      const parent = allById.get(cursor.previousReviewLogId)
+      if (!parent) {
+        throw new ReviewChainConflictError(
+          `Undone review operation "${cursor.id}" references missing predecessor "${cursor.previousReviewLogId}".`,
+          'missing-predecessor',
+        )
+      }
+
+      if (visited.has(parent.id)) {
+        throw new ReviewChainConflictError(
+          'Cycle detected in review operation chain.',
+          'cycle-detected',
+        )
+      }
+
+      if (
+        !areKnowledgeStatesEqual(
+          parent.nextKnowledgeState,
+          cursor.previousKnowledgeState,
+        )
+      ) {
+        throw new ReviewChainConflictError(
+          `Snapshot discontinuity between review "${parent.id}" and "${cursor.id}".`,
+          'snapshot-continuity-mismatch',
+        )
+      }
+
+      assertParentChildSequenceOrder(parent, cursor)
+
+      visited.add(parent.id)
+      cursor = parent
+    }
+  }
+
+  return { activeOrdered, undoneById }
+}
+
 /**
  * Orders a single `(vocabularyId, direction)` operation set strictly by its
  * `previousReviewLogId -> id` chain, without using timestamps.
  * Explicitly detects duplicate IDs, divergent branches (forks), missing predecessors,
- * cycles, and snapshot discontinuities.
+ * cycles, ownership mismatches, snapshot discontinuities, and sequence violations.
  */
 export function orderReviewLogChain(
   entries: readonly ReviewLogEntry[],
@@ -445,6 +1004,8 @@ export function orderReviewLogChain(
 
   const { vocabularyId, direction } = entries[0]
   const byId = new Map<string, ReviewLogEntry>()
+  const seenSequences = new Set<number>()
+  const seenUndoOperationIds = new Set<string>()
 
   for (const entry of entries) {
     if (entry.vocabularyId !== vocabularyId || entry.direction !== direction) {
@@ -454,6 +1015,8 @@ export function orderReviewLogChain(
       )
     }
 
+    assertSnapshotMatchesEntryOwner(entry)
+
     if (byId.has(entry.id)) {
       throw new ReviewChainConflictError(
         `Duplicate review operation id "${entry.id}" in chain.`,
@@ -461,6 +1024,7 @@ export function orderReviewLogChain(
       )
     }
 
+    assertEntrySequenceInvariants(entry, seenSequences, seenUndoOperationIds)
     byId.set(entry.id, entry)
   }
 
@@ -510,6 +1074,8 @@ export function orderReviewLogChain(
           'snapshot-continuity-mismatch',
         )
       }
+
+      assertParentChildSequenceOrder(previous, current)
     }
 
     ordered.push(current)
@@ -528,22 +1094,134 @@ export function orderReviewLogChain(
 
 /**
  * Reconciles a card's persisted `KnowledgeState` against its operation chain
- * idempotently, without relying on timestamp comparisons.
+ * idempotently, without relying on timestamp comparisons. Heals both interrupted
+ * forward Review WAL writes and interrupted Undo WAL writes (`undoneAt`).
  */
 export function reconcileKnowledgeState(
   currentState: KnowledgeState | undefined,
   cardLogs: readonly ReviewLogEntry[],
+  expectedOwner?: SrsCardOwner,
 ): ReconcileKnowledgeResult {
-  const ordered = orderReviewLogChain(cardLogs)
+  const { activeOrdered, undoneById } = validateCardReviewLogGroup(cardLogs)
+  assertStateMatchesOwnerContext(currentState, cardLogs, expectedOwner)
 
-  if (ordered.length === 0) {
-    if (currentState?.lastReviewLogId !== undefined) {
+  if (currentState?.lastReviewLogId !== undefined) {
+    const appliedIndex = activeOrdered.findIndex(
+      (entry) => entry.id === currentState.lastReviewLogId,
+    )
+
+    if (appliedIndex !== -1) {
+      if (
+        !areKnowledgeStatesEqual(
+          currentState,
+          activeOrdered[appliedIndex].nextKnowledgeState,
+        )
+      ) {
+        throw new ReviewChainConflictError(
+          `Card state does not match recorded snapshot of operation "${currentState.lastReviewLogId}".`,
+          'snapshot-continuity-mismatch',
+        )
+      }
+
+      if (appliedIndex === activeOrdered.length - 1) {
+        return {
+          status: 'up-to-date',
+          knowledgeState: structuredClone(currentState),
+          appliedLogIds: [],
+        }
+      }
+
+      const activeTail = activeOrdered[activeOrdered.length - 1]
+      return {
+        status: 'reconciled',
+        knowledgeState: structuredClone(activeTail.nextKnowledgeState),
+        appliedLogIds: activeOrdered
+          .slice(appliedIndex + 1)
+          .map((entry) => entry.id),
+      }
+    }
+
+    // Check if the card projection is lagging behind a committed Undo WAL entry
+    const undoneCurrent = undoneById.get(currentState.lastReviewLogId)
+    if (!undoneCurrent) {
       throw new ReviewChainConflictError(
-        `Card references review operation "${currentState.lastReviewLogId}", which is missing from review history.`,
+        `Card references unknown or forked review operation "${currentState.lastReviewLogId}".`,
         'unknown-card-review-id',
       )
     }
 
+    if (!areKnowledgeStatesEqual(currentState, undoneCurrent.nextKnowledgeState)) {
+      throw new ReviewChainConflictError(
+        `Card state does not match recorded snapshot of undone operation "${currentState.lastReviewLogId}".`,
+        'snapshot-continuity-mismatch',
+      )
+    }
+
+    const rolledBackUndoneIds: string[] = [undoneCurrent.id]
+    let earliestUndone = undoneCurrent
+    while (
+      earliestUndone.previousReviewLogId !== null &&
+      undoneById.has(earliestUndone.previousReviewLogId)
+    ) {
+      earliestUndone = undoneById.get(earliestUndone.previousReviewLogId)!
+      rolledBackUndoneIds.push(earliestUndone.id)
+    }
+
+    if (activeOrdered.length === 0) {
+      return {
+        status: 'reconciled',
+        knowledgeState: earliestUndone.previousKnowledgeState
+          ? structuredClone(earliestUndone.previousKnowledgeState)
+          : undefined,
+        appliedLogIds: rolledBackUndoneIds,
+      }
+    }
+
+    const activeTail = activeOrdered[activeOrdered.length - 1]
+    if (earliestUndone.previousReviewLogId === null) {
+      if (
+        !areKnowledgeStatesEqual(
+          earliestUndone.previousKnowledgeState,
+          activeOrdered[0].previousKnowledgeState,
+        )
+      ) {
+        throw new ReviewChainConflictError(
+          'Initial snapshot of undone operation diverges from active review chain.',
+          'initial-state-mismatch',
+        )
+      }
+
+      return {
+        status: 'reconciled',
+        knowledgeState: structuredClone(activeTail.nextKnowledgeState),
+        appliedLogIds: [
+          ...rolledBackUndoneIds,
+          ...activeOrdered.map((entry) => entry.id),
+        ],
+      }
+    }
+
+    const baseActiveIndex = activeOrdered.findIndex(
+      (entry) => entry.id === earliestUndone.previousReviewLogId,
+    )
+    if (baseActiveIndex === -1) {
+      throw new ReviewChainConflictError(
+        `Undone review "${earliestUndone.id}" references predecessor "${earliestUndone.previousReviewLogId}" outside active chain.`,
+        'unknown-card-review-id',
+      )
+    }
+
+    return {
+      status: 'reconciled',
+      knowledgeState: structuredClone(activeTail.nextKnowledgeState),
+      appliedLogIds: [
+        ...rolledBackUndoneIds,
+        ...activeOrdered.slice(baseActiveIndex + 1).map((entry) => entry.id),
+      ],
+    }
+  }
+
+  if (activeOrdered.length === 0) {
     return {
       status: 'up-to-date',
       knowledgeState: currentState ? structuredClone(currentState) : undefined,
@@ -551,99 +1229,119 @@ export function reconcileKnowledgeState(
     }
   }
 
-  const tail = ordered[ordered.length - 1]
-
-  if (currentState?.lastReviewLogId !== undefined) {
-    const appliedIndex = ordered.findIndex(
-      (entry) => entry.id === currentState.lastReviewLogId,
+  if (
+    !areKnowledgeStatesEqual(
+      currentState ?? null,
+      activeOrdered[0].previousKnowledgeState,
     )
-
-    if (appliedIndex === -1) {
-      throw new ReviewChainConflictError(
-        `Card references unknown or forked review operation "${currentState.lastReviewLogId}".`,
-        'unknown-card-review-id',
-      )
-    }
-
-    if (
-      !areKnowledgeStatesEqual(
-        currentState,
-        ordered[appliedIndex].nextKnowledgeState,
-      )
-    ) {
-      throw new ReviewChainConflictError(
-        `Card state does not match recorded snapshot of operation "${currentState.lastReviewLogId}".`,
-        'snapshot-continuity-mismatch',
-      )
-    }
-
-    if (appliedIndex === ordered.length - 1) {
-      return {
-        status: 'up-to-date',
-        knowledgeState: structuredClone(currentState),
-        appliedLogIds: [],
-      }
-    }
-
-    return {
-      status: 'reconciled',
-      knowledgeState: structuredClone(tail.nextKnowledgeState),
-      appliedLogIds: ordered.slice(appliedIndex + 1).map((entry) => entry.id),
-    }
-  }
-
-  if (!areKnowledgeStatesEqual(currentState ?? null, ordered[0].previousKnowledgeState)) {
+  ) {
     throw new ReviewChainConflictError(
       'Pre-FSRS card state does not match the initial snapshot of the review chain.',
       'initial-state-mismatch',
     )
   }
 
+  const activeTail = activeOrdered[activeOrdered.length - 1]
   return {
     status: 'reconciled',
-    knowledgeState: structuredClone(tail.nextKnowledgeState),
-    appliedLogIds: ordered.map((entry) => entry.id),
+    knowledgeState: structuredClone(activeTail.nextKnowledgeState),
+    appliedLogIds: activeOrdered.map((entry) => entry.id),
   }
 }
 
 /**
- * Computes the exact restored `KnowledgeState | null` when undoing the tail review
- * of a card's operation chain. Returns `null` when the card had no `KnowledgeState`
- * prior to the undone review.
+ * Computes the exact restored `KnowledgeState | null` when undoing a specific
+ * `targetReviewLogId` on a card's active operation chain. Never substitutes another
+ * active review when `targetReviewLogId` is already undone or superseded.
  */
 export function resolveUndoKnowledgeState(
   currentState: KnowledgeState | undefined,
   cardLogs: readonly ReviewLogEntry[],
+  targetReviewLogId: string,
+  expectedOwner?: SrsCardOwner,
 ): UndoKnowledgeResult {
-  const ordered = orderReviewLogChain(cardLogs)
-
-  if (ordered.length === 0 || currentState === undefined) {
-    throw new ReviewChainConflictError(
-      'Cannot undo review: no applied review operation exists.',
-      'unknown-card-review-id',
+  if (!isTrimmedId(targetReviewLogId)) {
+    throw new TypeError(
+      'Invalid targetReviewLogId: expected a non-empty trimmed string.',
     )
   }
 
-  const tail = ordered[ordered.length - 1]
+  let activeOrdered: ReviewLogEntry[]
+  let undoneById: Map<string, ReviewLogEntry>
 
-  if (currentState.lastReviewLogId !== tail.id) {
-    throw new ReviewChainConflictError(
-      `Cannot undo review "${tail.id}": card is currently at "${currentState.lastReviewLogId ?? 'unreviewed'}".`,
-      'unknown-card-review-id',
-    )
+  try {
+    const validated = validateCardReviewLogGroup(cardLogs)
+    activeOrdered = validated.activeOrdered
+    undoneById = validated.undoneById
+    assertStateMatchesOwnerContext(currentState, cardLogs, expectedOwner)
+  } catch (error) {
+    if (error instanceof ReviewChainConflictError) {
+      return {
+        status: 'chain-conflict',
+        reason: error.reason,
+        message: error.message,
+      }
+    }
+    throw error
   }
 
-  if (!areKnowledgeStatesEqual(currentState, tail.nextKnowledgeState)) {
-    throw new ReviewChainConflictError(
-      `Cannot undo review "${tail.id}": current card state diverges from the recorded post-review snapshot.`,
-      'snapshot-continuity-mismatch',
-    )
+  const activeTail =
+    activeOrdered.length > 0 ? activeOrdered[activeOrdered.length - 1] : null
+
+  if (undoneById.has(targetReviewLogId)) {
+    return {
+      status: 'undo-target-conflict',
+      targetReviewLogId,
+      activeTailLogId: activeTail ? activeTail.id : null,
+    }
+  }
+
+  if (activeTail === null) {
+    if (currentState?.lastReviewLogId !== undefined) {
+      return {
+        status: 'chain-conflict',
+        reason: 'unknown-card-review-id',
+        message: `Card references review operation "${currentState.lastReviewLogId}", but no active review operation exists.`,
+      }
+    }
+
+    return {
+      status: 'nothing-to-undo',
+    }
+  }
+
+  if (activeTail.id !== targetReviewLogId) {
+    return {
+      status: 'undo-target-conflict',
+      targetReviewLogId,
+      activeTailLogId: activeTail.id,
+    }
+  }
+
+  if (
+    currentState === undefined ||
+    currentState.lastReviewLogId !== activeTail.id
+  ) {
+    return {
+      status: 'chain-conflict',
+      reason: 'unknown-card-review-id',
+      message: `Cannot undo review "${activeTail.id}": card is currently at "${currentState?.lastReviewLogId ?? 'unreviewed'}".`,
+    }
+  }
+
+  if (!areKnowledgeStatesEqual(currentState, activeTail.nextKnowledgeState)) {
+    return {
+      status: 'chain-conflict',
+      reason: 'snapshot-continuity-mismatch',
+      message: `Cannot undo review "${activeTail.id}": current card state diverges from the recorded post-review snapshot.`,
+    }
   }
 
   return {
-    undoneLogId: tail.id,
-    restoredKnowledgeState: tail.previousKnowledgeState
-      ? structuredClone(tail.previousKnowledgeState)
+    status: 'ready',
+    undoneLogId: targetReviewLogId,
+    restoredKnowledgeState: activeTail.previousKnowledgeState
+      ? structuredClone(activeTail.previousKnowledgeState)
       : null,
   }
 }

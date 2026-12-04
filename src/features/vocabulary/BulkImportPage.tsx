@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { CreateVocabularyItemInput, VocabularyItem } from '../../domain/vocabulary'
 import {
   editorValueToVocabularyInput,
@@ -41,7 +41,10 @@ export function BulkImportPage({
   const [rawInput, setRawInput] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saveMessage, setSaveMessage] = useState<string | null>(null)
+  const [isSaving, setIsSaving] = useState(false)
+  const isSavingRef = useRef(false)
   const bulk = useBulkVocabularyImport(libraryItems)
+  const isMutatingSave = isSaving || library.isMutating
 
   const counts = useMemo(() => {
     return bulk.items.reduce(
@@ -66,13 +69,21 @@ export function BulkImportPage({
   )
 
   function handleStart() {
+    if (isMutatingSave) {
+      return
+    }
     setSaveError(null)
     setSaveMessage(null)
     bulk.startImport(rawInput)
   }
 
-  function handleSave() {
+  async function handleSave() {
+    if (isSavingRef.current || library.isMutating || bulk.isProcessing) {
+      return
+    }
+
     const inputs: CreateVocabularyItemInput[] = []
+    const targetSavedIds = new Set<string>()
     const seen = new Set(
       libraryItems
         .filter((item) => item.languageCode === 'ja')
@@ -95,6 +106,7 @@ export function BulkImportPage({
       }
       seen.add(normalizedTerm)
       inputs.push(input)
+      targetSavedIds.add(item.id)
     }
 
     if (!inputs.length) {
@@ -102,15 +114,24 @@ export function BulkImportPage({
       return
     }
 
+    isSavingRef.current = true
+    setIsSaving(true)
     try {
-      library.addItems(inputs)
-      bulk.markSaved(new Set(selectedItems.map((item) => item.id)))
+      await library.addItems(inputs)
+      bulk.markSaved(targetSavedIds)
       setSaveError(null)
-      setSaveMessage(`${inputs.length} ${inputs.length === 1 ? 'word' : 'words'} saved to your library.`)
+      setSaveMessage(
+        `${inputs.length} ${inputs.length === 1 ? 'word' : 'words'} saved to your library.`,
+      )
     } catch (error) {
       setSaveError(
-        error instanceof Error ? error.message : 'Unable to save selected words.',
+        error instanceof Error
+          ? error.message
+          : 'Unable to save selected words.',
       )
+    } finally {
+      isSavingRef.current = false
+      setIsSaving(false)
     }
   }
 
@@ -124,26 +145,26 @@ export function BulkImportPage({
 
       <label className="bulk-input-label">
         <span>Japanese words</span>
-        <textarea
-          value={rawInput}
-          onChange={(event) => setRawInput(event.target.value)}
-          placeholder={'食べる\n美しい\n静か'}
-          rows={8}
-          disabled={bulk.isProcessing}
-        />
-      </label>
+          <textarea
+            value={rawInput}
+            onChange={(event) => setRawInput(event.target.value)}
+            placeholder={'食べる\n美しい\n静か'}
+            rows={8}
+            disabled={bulk.isProcessing || isMutatingSave}
+          />
+        </label>
 
-      <div className="bulk-input-actions">
-        <span>{rawInput.split(/\r?\n/).filter((line) => line.trim()).length} entered</span>
-        <button
-          className="button button-primary"
-          type="button"
-          onClick={handleStart}
-          disabled={bulk.isProcessing}
-        >
-          Generate list
-        </button>
-      </div>
+        <div className="bulk-input-actions">
+          <span>{rawInput.split(/\r?\n/).filter((line) => line.trim()).length} entered</span>
+          <button
+            className="button button-primary"
+            type="button"
+            onClick={handleStart}
+            disabled={bulk.isProcessing || isMutatingSave}
+          >
+            Generate list
+          </button>
+        </div>
 
       {bulk.inputError && <p className="form-error" role="alert">{bulk.inputError}</p>}
 
@@ -169,25 +190,39 @@ export function BulkImportPage({
           </div>
 
           <div className="bulk-results-actions">
-            <button type="button" onClick={() => bulk.selectSuccessful(true)}>
+            <button
+              type="button"
+              disabled={isMutatingSave}
+              onClick={() => bulk.selectSuccessful(true)}
+            >
               Select all successful
             </button>
-            <button type="button" onClick={() => bulk.selectSuccessful(false)}>
+            <button
+              type="button"
+              disabled={isMutatingSave}
+              onClick={() => bulk.selectSuccessful(false)}
+            >
               Deselect all
             </button>
             {bulk.isProcessing && (
               <button type="button" onClick={bulk.cancel}>Cancel processing</button>
             )}
             {!bulk.isProcessing && counts.failed > 0 && (
-              <button type="button" onClick={bulk.retryFailed}>Retry failed</button>
+              <button
+                type="button"
+                disabled={isMutatingSave}
+                onClick={bulk.retryFailed}
+              >
+                Retry failed
+              </button>
             )}
             <button
               className="button button-primary"
               type="button"
               onClick={handleSave}
-              disabled={!selectedItems.length || bulk.isProcessing}
+              disabled={!selectedItems.length || bulk.isProcessing || isMutatingSave}
             >
-              Save selected ({selectedItems.length})
+              {isMutatingSave ? 'Saving...' : `Save selected (${selectedItems.length})`}
             </button>
           </div>
 
@@ -207,6 +242,7 @@ export function BulkImportPage({
                       <input
                         type="checkbox"
                         checked={item.selected}
+                        disabled={isMutatingSave}
                         onChange={(event) =>
                           bulk.setSelected(item.id, event.target.checked)
                         }
